@@ -1,0 +1,18 @@
+# 빌드 결과물
+*.o
+*.so
+*.a
+rcuda-server
+vecadd
+/tests/*
+!/tests/*.cu
+!/tests/*.sh
+!/tests/*.py
+
+# 실험 결과 (대용량은 /srv/remotecu 에)
+bench/results/
+*.log
+
+# 에디터 / OS
+.vscode/
+.DS_Store

@@ -1,69 +1,75 @@
 # RemoteCU
 
-GPU가 없는 머신에서 평범한 CUDA 프로그램을 **코드 수정 없이** 실행하고, 실제 연산은 원격 서버의 GPU에서 수행하는 API 원격화(API remoting) 프로젝트입니다. rCUDA와 같은 구조를 학부 교과 지식(시스템프로그래밍, 네트워크프로그래밍, 컴퓨터망, 대규모병렬컴퓨팅)으로 직접 구현합니다.
+GPU가 없는 Linux 클라이언트의 CUDA 호출을 LD_PRELOAD로 가로채 TCP로 서버 GPU에서 실행하는 프로젝트다. 테스트 앱은 `nvcc -cudart shared`로 동적 링크한다. 커널 코드는 REGISTER_FATBIN으로 전달한다.
 
-```
-remotecu/
-├── protocol.h              # [B] 공용 메시지 규약 (헤더 + payload). 변경 시 전원 리뷰
-├── common/                 # [B] 전송·직렬화 공용 코드
-├── client/libremotecuda.c  # [A] 클라이언트 가로채기 계층 (LD_PRELOAD 공유 라이브러리)
-├── server/server.c         # [C] 서버 데몬 + 스케줄러 훅 + GPU 실행 엔진
-├── tests/vecadd.cu         # [D] 테스트용 CUDA 앱
-├── bench/                  # [D] 벤치마크, netem 실험
-├── docs/                   # 프로토콜 문서, 발표 자료
-└── Makefile
-```
+## 현재 구현
+
+클라이언트의 기존 호출과 wire 형식을 유지하면서 C 파트 서버를 접속·세션·검증·GPU·자원·FIFO 스케줄러로 나눴다. 스케줄러는 C 파트에 포함된다.
+
+| 경로 | 역할 |
+| --- | --- |
+| `protocol.h` | 기존 opcode와 wire 구조체 |
+| `common/io.h` | 부분 송수신·EINTR·EOF 처리 |
+| `client/libremotecuda.c` | CUDA 호출 가로채기 |
+| `server/main.c`, `config.h` | 서버 시작·종료와 제한값 |
+| `server/connection.*`, `session.*` | 접속, 스레드, 세션 수명 |
+| `server/dispatch.*` | 요청 검증, 처리, 응답 |
+| `server/gpu.*` | 세션별 Driver context·stream과 GPU 실행 |
+| `server/resource.*`, `scheduler.*` | 소유권·할당량·회수와 비선점 FIFO |
+| `tests/server/` | CPU 단위·mock·TCP 검증 |
+| `tests/vecadd.cu` | 기존 CUDA 벡터 덧셈 앱 |
+| `docs/server-design.md` | 설계, 잠금, 제한, 검증 결과 |
+
+지원 범위는 기존 malloc/free, H2D·D2H·D2D 복사, memset, 동기화, fatbin·함수 등록과 커널 실행 경로다. `cuda`로 시작하는 Runtime API 전체 지원은 향후 목표이며 이번 구현에 포함하지 않는다.
 
 ## 빌드와 실행
 
-**서버 (GPU 머신, CUDA 12.4 이상)**
-```bash
-make server
+서버는 Linux x86_64, CUDA Toolkit 12.4 이상과 호환 NVIDIA 드라이버가 필요하다. Driver API로 실행하며 libcudart를 링크하지 않는다. 클라이언트 공유 라이브러리는 CUDA 헤더 없이 빌드할 수 있다.
+
+```sh
+make client
+make server CUDA_HOME=/usr/local/cuda
+make example ARCH=sm_86
 ./rcuda-server 9999
 ```
 
-**클라이언트**
-```bash
-make client                       # gcc만 있으면 됨
-make example                      # nvcc 필요 (서버에서 빌드 후 복사해도 됨)
+다른 터미널 또는 GPU 없는 클라이언트에서 실행한다.
+
+```sh
 RCUDA_SERVER=<서버IP>:9999 LD_PRELOAD=./libremotecuda.so ./vecadd
 ```
-처음엔 서버 한 대에서 `RCUDA_SERVER=127.0.0.1:9999`로 클라이언트와 서버를 같이 띄워 디버깅하는 것을 추천합니다. 서버 터미널에 단계별 로그가 찍힙니다.
 
-## 1~7단계와 코드 위치
+`ARCH`는 서버 GPU에 맞춘다. CUDA 앱의 `-cudart shared` 옵션은 유지해야 한다. 기존 CUDA 12.8 이상 launch stub 경로도 유지했다.
 
-| 단계 | 클라이언트 (`libremotecuda.c`) | 서버 (`server.c`) |
-|---|---|---|
-| 1. 연결 | `connect_locked()` — 첫 CUDA 호출 시 자동 연결, `OP_HELLO` | `main()`의 `accept()`, 클라이언트당 스레드 |
-| 2. 커널 등록 | `__cudaRegisterFatBinary`, `__cudaRegisterFunction` | `cuModuleLoadData`, `cuModuleGetFunction`, `cuFuncGetParamInfo` |
-| 3. 메모리 할당 | `cudaMalloc` | `OP_MALLOC` → `cudaMalloc` |
-| 4. 입력 전송 | `cudaMemcpy(H2D)` | `OP_MEMCPY_H2D` |
-| 5. 커널 실행 | `__cudaPush/PopCallConfiguration`, `cudaLaunchKernel`, `__cudaGetKernel`/`__cudaLaunchKernel` | `OP_LAUNCH` → `cuLaunchKernel` |
-| 6. 결과 회수 | `cudaMemcpy(D2H)` | `OP_MEMCPY_D2H` |
-| 7. 정리 | `cudaFree`, 종료 시 destructor가 `OP_BYE` | `cleanup()` — 남은 메모리·모듈 회수 |
+## GPU 없이 테스트
 
-## 핵심 설계 포인트
+Linux에서 다음 명령을 실행한다. 테스트에는 CUDA Toolkit이 필요하지 않다.
 
-- **커널 인자 크기 문제**: `cudaLaunchKernel`이 받는 `args`는 "인자를 가리키는 포인터 배열"이라 크기 정보가 없습니다. 2단계에서 서버가 `cuFuncGetParamInfo`로 인자별 크기를 조회해 클라이언트에 알려주고, 클라이언트는 그 크기대로 값을 이어붙여 보냅니다.
-- **device 포인터**: 클라이언트는 서버 GPU 주소를 불투명한 값으로 들고만 있다가 다시 서버로 보냅니다. 구조체 안의 포인터도 그대로 동작합니다.
-- **두 가지 launch 경로**: CUDA 12.8 이후 nvcc는 `cudaLaunchKernel` 대신 `__cudaGetKernel` + `__cudaLaunchKernel`을 호출하는 코드를 생성합니다. 둘 다 가로챕니다.
-- **스케줄러 훅**: `server.c`의 `sched_enter()` / `sched_exit()`가 모든 GPU 작업 직전·직후에 호출됩니다. 멀티테넌트 스케줄링 정책은 여기에 구현합니다.
+```sh
+make test
+make test-network
+```
 
-## 빌드 시 주의: GPU 아키텍처
+첫 명령은 자원·FIFO·요청 검증·단편화된 I/O·연결 정리·GPU 완료 대기를 검사한다. 두 번째는 CPU mock 서버에 실제 TCP로 연결하고 클라이언트 라이브러리와 두 프로세스를 검사한다. mock의 벡터 덧셈은 실제 GPU의 `vecadd.cu` 실행과 구분한다.
 
-CUDA Toolkit 버전이 드라이버가 지원하는 버전(`nvidia-smi`의 `CUDA Version`)보다 높으면, PTX를 실행 시점에 컴파일하는 단계에서 실패할 수 있습니다. 서버 GPU용 기계어(SASS)를 직접 넣도록 `-arch`를 지정하세요. Makefile 기본값은 RTX 3060용 `sm_86`입니다. 다른 GPU라면 `make example ARCH=sm_XX`로 바꿉니다.
+Windows CPU 보조 테스트는 아래와 같다. Clang·ld.lld와 MinGW C 헤더가 필요하며, Windows 테스트 어댑터를 사용한다.
 
-## 현재 한계 (확장 과제)
+```powershell
+python tests/server/test_windows.py --clang-bin "Clang 실행 파일 디렉터리"
+```
 
-- 앱은 반드시 `nvcc -cudart shared`로 빌드해야 함 (기본값인 정적 링크는 가로챌 수 없음)
-- `-rdc=true`(separate compilation), `__device__`/`__constant__` 전역 변수, 스트림·이벤트, `cudaMemcpyAsync`, Unified Memory, cuBLAS 등 라이브러리 미지원
-- 모든 호출이 동기식 요청-응답 → 작은 호출이 많으면 느림 (batching이 다음 최적화 대상)
-- 큰 memcpy를 서버 메모리에 통째로 받음 (청크 단위 스트리밍으로 개선 가능)
-- `cudaDeviceSynchronize`가 기기 전체를 동기화 → 클라이언트별 스트림으로 분리 필요
-- 인증·암호화 없음: 아무나 접속해 GPU에서 코드를 실행할 수 있으므로 **랩 내부망에서만 쓰거나 SSH 터널로 접속**할 것
+## 실행 정책과 제한
 
-## 검증 상태
+- 세션마다 Driver context와 stream 하나를 사용한다. GPU 요청은 명시적 FIFO로 직렬 실행하며 stream 완료 뒤에 다음 작업을 허용한다.
+- 기본값은 최대 16개 세션, 요청·응답 각각 64 MiB, 세션의 추적된 GPU 메모리 256 MiB다. 상세 제한은 `server/config.h`에 있다.
+- 복사·memset은 할당 내부 포인터와 범위를 검사한다. free는 시작 주소만 허용한다. 정상·비정상 종료에서는 남은 자원을 정리한다.
+- FIFO는 비선점 정책이다. 긴 커널의 강제 중단이나 시간 공정성을 보장하지 않는다.
+- 인증·암호화, 임의 GPU 코드의 완전한 보안 격리, 사용자 stream·event·Async Runtime API·Unified Memory는 지원하지 않는다.
 
-- 클라이언트/서버 모두 CUDA 12.9 헤더 기준으로 컴파일 확인
-- 소켓·프로토콜 계층(연결, 3MB 전송 왕복, 에러 전달, 종료 처리)은 mock 서버로 동작 확인
-- **실제 GPU에서의 end-to-end 실행(`vecadd` PASS)은 아직 미검증** — 서버 머신에서 첫 테스트 필요
+## 이번에 확인한 결과
+
+Windows 동기화 어댑터와 I/O·GPU mock을 사용한 CPU 테스트 3종은 PASS다. Clang 19로 Android x86_64 대상의 클라이언트 공유 라이브러리와 mock 서버 교차 빌드, 서버 core·테스트의 엄격한 구문 검사를 완료했다. 이 결과물은 Linux glibc 배포 바이너리가 아니다.
+
+Linux 네이티브 빌드와 실제 TCP 테스트는 실행하지 못했다. 현재 실행 환경은 로컬 TCP 연결도 WinError 10013으로 차단한다. 실제 CUDA 서버 빌드, 기존 vecadd 원격 실행, GPU에서 두 클라이언트 실행은 Toolkit·드라이버가 있는 호스트에서 확인해야 한다.
+
+제공받은 압축 파일 기준의 구현이며 GitHub 원격 최신 상태와 비교하지 못했다. 설계와 재현 절차, 검증 범위는 [서버 설계 문서](docs/server-design.md)에 정리했다.

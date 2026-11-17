@@ -11,9 +11,6 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include <errno.h>
-#include <sys/types.h>
-#include <sys/socket.h>
 
 #define RC_DEFAULT_PORT 9999
 #define RC_MAX_PARAMS   64      /* 커널 하나가 가질 수 있는 최대 인자 수 */
@@ -45,29 +42,5 @@ typedef struct {
     uint32_t shmem;
     uint32_t nparams;
 } rc_launch_hdr;
-
-/* send()/recv()는 요청한 바이트를 한 번에 다 처리한다는 보장이 없으므로 반복한다. */
-static inline int rc_send_all(int fd, const void *buf, size_t n)
-{
-    const char *p = (const char *)buf;
-    while (n > 0) {
-        ssize_t k = send(fd, p, n, MSG_NOSIGNAL);
-        if (k < 0) { if (errno == EINTR) continue; return -1; }
-        p += k; n -= (size_t)k;
-    }
-    return 0;
-}
-
-static inline int rc_recv_all(int fd, void *buf, size_t n)
-{
-    char *p = (char *)buf;
-    while (n > 0) {
-        ssize_t k = recv(fd, p, n, 0);
-        if (k == 0) return -1;                       /* 상대가 연결을 닫음 */
-        if (k < 0) { if (errno == EINTR) continue; return -1; }
-        p += k; n -= (size_t)k;
-    }
-    return 0;
-}
 
 #endif

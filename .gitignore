@@ -8,6 +8,9 @@ vecadd
 !/tests/*.cu
 !/tests/*.sh
 !/tests/*.py
+!/tests/server/
+.test-bin/
+__pycache__/
 
 # 실험 결과 (대용량은 /srv/remotecu 에)
 bench/results/

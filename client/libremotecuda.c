@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include "../protocol.h"
+#include "../common/io.h"
 
 /* ---- CUDA 헤더 없이 컴파일하기 위한 최소 정의 (ABI는 cuda_runtime_api.h와 동일) ---- */
 typedef int cudaError_t;

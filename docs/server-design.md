@@ -1,6 +1,6 @@
 # C 파트 서버 설계
 
-이 구현은 제공된 `remotecu-main.zip`을 기준으로 한다. 원격 저장소의 최신 상태는 확인하지 못했다. 기존 opcode, 요청·응답 구조, REGISTER_FATBIN 및 커널 인자 전달 형식은 유지했다. 이번 구현은 기존 지원 API에 한정하며, Runtime API 전체 지원은 향후 목표다.
+기존 opcode, 요청·응답 구조, REGISTER_FATBIN 및 커널 인자 전달 형식은 유지했다. 이번 구현은 기존 지원 API에 한정하며, Runtime API 전체 지원은 향후 목표다.
 
 ## 파일별 책임
 

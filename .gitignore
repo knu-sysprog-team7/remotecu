@@ -6,6 +6,7 @@ rcuda-server
 vecadd
 /tests/*
 !/tests/*.cu
+!/tests/*.h
 !/tests/*.sh
 !/tests/*.py
 !/tests/server/

@@ -10,7 +10,7 @@ GPU가 없는 Linux 클라이언트의 CUDA 호출을 LD_PRELOAD로 가로채 TC
 | --- | --- |
 | `protocol.h` | 기존 opcode와 wire 구조체 |
 | `common/io.h` | 부분 송수신·EINTR·EOF 처리 |
-| `client/libremotecuda.c` | CUDA 호출 가로채기 |
+| `client/*.c`, `client/*.h` | CUDA 호출 가로채기 (`libremotecuda.so`). 파일 구성은 `client/internal.h` 참고 |
 | `server/main.c`, `config.h` | 서버 시작·종료와 제한값 |
 | `server/connection.*`, `session.*` | 접속, 스레드, 세션 수명 |
 | `server/dispatch.*` | 요청 검증, 처리, 응답 |

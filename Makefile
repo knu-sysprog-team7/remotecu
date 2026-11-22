@@ -17,8 +17,12 @@ client: libremotecuda.so
 server: rcuda-server
 example: vecadd
 
-libremotecuda.so: client/libremotecuda.c protocol.h common/io.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared -fPIC -o $@ client/libremotecuda.c -pthread
+CLIENT_SRCS = client/connection.c client/error.c client/registry.c client/memory.c client/launch.c client/device.c
+CLIENT_HEADERS = $(wildcard client/*.h) protocol.h common/io.h
+
+# -fvisibility=hidden: EXPORT 표시한 CUDA 함수만 공개하고 내부 rc_* 함수는 숨긴다.
+libremotecuda.so: $(CLIENT_SRCS) $(CLIENT_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden $(LDFLAGS) -shared -fPIC -o $@ $(CLIENT_SRCS) -pthread
 
 rcuda-server: server/main.c server/gpu.c $(SERVER_CORE) $(SERVER_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) -I$(CUDA_HOME)/include $(LDFLAGS) -o $@ server/main.c server/gpu.c $(SERVER_CORE) -L$(CUDA_HOME)/lib64 -lcuda

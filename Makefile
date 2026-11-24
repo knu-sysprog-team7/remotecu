@@ -12,13 +12,14 @@ SERVER_HEADERS = $(wildcard server/*.h) protocol.h common/io.h
 TEST_FLAGS = $(SERVER_FLAGS) -UNDEBUG
 MOCK_IO_FLAGS = -Dsend=rc_test_send -Drecv=rc_test_recv
 
-all: client server example
+all: client server example top
 client: libremotecuda.so
 server: rcuda-server
 example: vecadd
+top: rcuda-top
 
 CLIENT_SRCS = client/connection.c client/error.c client/registry.c client/memory.c client/launch.c client/device.c
-CLIENT_HEADERS = $(wildcard client/*.h) protocol.h common/io.h
+CLIENT_HEADERS = $(wildcard client/*.h) protocol.h common/io.h common/monitor.h
 
 # -fvisibility=hidden: EXPORT 표시한 CUDA 함수만 공개하고 내부 rc_* 함수는 숨긴다.
 libremotecuda.so: $(CLIENT_SRCS) $(CLIENT_HEADERS)
@@ -26,6 +27,10 @@ libremotecuda.so: $(CLIENT_SRCS) $(CLIENT_HEADERS)
 
 rcuda-server: server/main.c server/gpu.c $(SERVER_CORE) $(SERVER_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) -I$(CUDA_HOME)/include $(LDFLAGS) -o $@ server/main.c server/gpu.c $(SERVER_CORE) -L$(CUDA_HOME)/lib64 -lcuda
+
+# 모니터(curses). CUDA 없이 빌드된다.
+rcuda-top: tools/rcuda-top.c protocol.h common/monitor.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tools/rcuda-top.c -lncurses
 
 vecadd: tests/vecadd.cu
 	$(NVCC) -cudart shared $(if $(strip $(ARCH)),-arch=$(ARCH)) -o $@ tests/vecadd.cu
@@ -55,7 +60,7 @@ test-network: client mock-server
 	$(PYTHON) tests/server/test_network.py
 
 clean:
-	rm -f libremotecuda.so rcuda-server vecadd
+	rm -f libremotecuda.so rcuda-server rcuda-top vecadd
 	rm -rf .test-bin
 
-.PHONY: all client server example test mock-server test-network clean
+.PHONY: all client server example top test mock-server test-network clean

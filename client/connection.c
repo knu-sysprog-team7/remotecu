@@ -3,6 +3,9 @@
  * 연결은 프로세스당 소켓 하나다. 처음 CUDA 호출이 들어올 때 연결한다(지연 연결).
  * nvcc가 만든 코드는 main() 전에 __cudaRegisterFatBinary를 부르므로 실제로는 그때 연결된다.
  * 접속할 서버는 환경변수 RCUDA_SERVER("host:port" 또는 "host")로 정한다.
+ *
+ * 환경변수 RCUDA_MONITOR(소켓 경로)가 있으면 요청마다 호출 기록을 모니터(rcuda-top client)로
+ * 보낸다. 기록 형식은 common/monitor.h. 모니터가 없거나 느려도 앱은 기다리지 않는다.
  */
 #define _GNU_SOURCE
 #include <netdb.h> /* getaddrinfo: "host:port" 문자열 → 소켓 주소 */
@@ -13,13 +16,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h> /* socket, connect, setsockopt */
+#include <sys/un.h>     /* sockaddr_un: 모니터 소켓 주소 */
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../common/io.h"
+#include "../common/monitor.h"
 #include "internal.h"
 
 static int g_sock = -1;                                    /* 서버와 연결된 소켓 하나 */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER; /* 요청-응답 쌍이 섞이지 않게 */
+
+static int g_mon = -1;                 /* 모니터로 기록을 보내는 소켓. RCUDA_MONITOR가 없으면 -1 */
+static struct sockaddr_un g_mon_addr;  /* 모니터 소켓 경로 */
 
 void rc_lock(void) { pthread_mutex_lock(&g_lock); }
 void rc_unlock(void) { pthread_mutex_unlock(&g_lock); }
@@ -33,8 +43,66 @@ void rc_die(const char* msg) {
     exit(1);
 }
 
+/* ---- 모니터 기록 ---- */
+
+static uint64_t now_ns(clockid_t clock) {
+    struct timespec ts;
+    clock_gettime(clock, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* RCUDA_MONITOR가 있으면 datagram 소켓을 만든다. 실패하면 조용히 기록 없이 동작한다.
+ * SOCK_NONBLOCK: 모니터 수신 버퍼가 차도 앱이 기다리지 않는다.
+ * SOCK_CLOEXEC : 앱이 exec한 다른 프로그램에 소켓이 넘어가지 않는다. */
+static void monitor_open_locked(void) {
+    const char* path = getenv(RC_MONITOR_ENV);
+    if (!path || !*path || strlen(path) >= sizeof g_mon_addr.sun_path) return;
+    g_mon = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (g_mon < 0) return;
+    memset(&g_mon_addr, 0, sizeof g_mon_addr);
+    g_mon_addr.sun_family = AF_UNIX;
+    memcpy(g_mon_addr.sun_path, path, strlen(path) + 1);
+}
+
+/* 기록 하나를 보낸다. 모니터가 꺼져 있거나 버퍼가 차면 그 기록은 버린다.
+ * datagram 소켓은 연결이 없으므로 모니터가 종료돼도 SIGPIPE가 생기지 않는다.
+ * 앱이 보는 errno가 바뀌지 않게 저장했다가 되돌린다. */
+static void monitor_send_locked(uint32_t op, const void* a, size_t na, const void* b, size_t nb,
+                                int status, uint64_t bytes, uint64_t start, uint64_t dur) {
+    int saved_errno = errno;
+    rc_monitor_rec r;
+    memset(&r, 0, sizeof r);
+    r.pid = (uint32_t)getpid();
+    r.op = op;
+    r.status = status;
+    r.bytes = bytes;
+    r.start_ns = start;
+    r.dur_ns = dur;
+    if (op == OP_REGISTER_FUNC && na >= 2 * sizeof(uint32_t)) {
+        memcpy(&r.func_id, (const char*)a + sizeof(uint32_t), sizeof r.func_id); /* {module_id, func_id} */
+        size_t n = nb ? nb - 1 : 0;                                              /* 이름 끝의 '\0' 제외 */
+        if (n > sizeof r.name - 1) n = sizeof r.name - 1;
+        memcpy(r.name, b, n);
+    } else if (op == OP_LAUNCH && na >= sizeof(rc_launch_hdr)) {
+        rc_launch_hdr lh;
+        memcpy(&lh, a, sizeof lh);
+        r.func_id = lh.func_id;
+        snprintf(r.name, sizeof r.name, "<<<%llu,%llu>>>",
+                 (unsigned long long)lh.grid[0] * lh.grid[1] * lh.grid[2],
+                 (unsigned long long)lh.block[0] * lh.block[1] * lh.block[2]);
+    }
+    (void)sendto(g_mon, &r, sizeof r, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr*)&g_mon_addr,
+                 sizeof g_mon_addr);
+    errno = saved_errno;
+}
+
 int rc_call_locked(uint32_t op, const void* a, size_t na, const void* b, size_t nb, void* out,
                    size_t out_cap, uint64_t* out_len) {
+    uint64_t start = 0, t0 = 0;
+    if (g_mon >= 0) {
+        start = now_ns(CLOCK_REALTIME);  /* 화면에 보여 줄 시각 */
+        t0 = now_ns(CLOCK_MONOTONIC);    /* 걸린 시간 측정용: 시계를 바꿔도 거꾸로 가지 않는다 */
+    }
     rc_req_hdr h = {op, 0, (uint64_t)(na + nb)};
     if (rc_send_all(g_sock, &h, sizeof h) || (na && rc_send_all(g_sock, a, na)) ||
         (nb && rc_send_all(g_sock, b, nb)))
@@ -45,6 +113,9 @@ int rc_call_locked(uint32_t op, const void* a, size_t na, const void* b, size_t 
     if (r.len > out_cap) rc_die("response larger than expected");
     if (r.len && rc_recv_all(g_sock, out, r.len)) rc_die("recv failed");
     if (out_len) *out_len = r.len;
+    if (g_mon >= 0)
+        monitor_send_locked(op, a, na, b, nb, r.status, na + nb + r.len, start,
+                            now_ns(CLOCK_MONOTONIC) - t0);
     return r.status;
 }
 
@@ -89,6 +160,8 @@ void rc_connect_locked(void) {
     int one = 1; /* 작은 요청이 Nagle 알고리즘 때문에 지연되지 않게 */
     setsockopt(g_sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
+    monitor_open_locked(); /* HELLO부터 기록되도록 첫 요청 전에 연다 */
+
     uint32_t pid = (uint32_t)getpid();
     if (rc_call_locked(OP_HELLO, &pid, sizeof pid, NULL, 0, NULL, 0, NULL) != cudaSuccess)
         rc_die("server rejected HELLO");
@@ -111,6 +184,11 @@ __attribute__((destructor)) static void rc_fini(void) {
         rc_send_all(g_sock, &h, sizeof h);
         close(g_sock);
         g_sock = -1;
+    }
+    if (g_mon >= 0) { /* BYE는 응답이 없으므로 시간 0으로 기록해 모니터에 종료를 알린다 */
+        monitor_send_locked(OP_BYE, NULL, 0, NULL, 0, 0, 0, now_ns(CLOCK_REALTIME), 0);
+        close(g_mon);
+        g_mon = -1;
     }
     pthread_mutex_unlock(&g_lock);
 }

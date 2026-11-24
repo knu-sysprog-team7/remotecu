@@ -112,6 +112,12 @@ int rc_validate_request(const rc_session *s, const rc_req_hdr *h, const void *p)
     }
 }
 
+/* Size shown in the monitor's error log: the requested bytes for cudaMalloc, else the payload size. */
+static uint64_t error_size(const rc_req_hdr *h, const void *p)
+{
+    return h->op == OP_MALLOC && h->len == 8 && p ? u64_at(p, 0) : h->len;
+}
+
 int rc_reply(int fd, int status, const void *data, size_t size)
 {
     if (size > RC_MAX_RESPONSE || (size && !data)) return -1;
@@ -123,9 +129,15 @@ int rc_reply(int fd, int status, const void *data, size_t size)
 int rc_dispatch(rc_session *s, const rc_req_hdr *h, const void *p)
 {
     int status = rc_validate_request(s, h, p);
-    if (status) return rc_reply(s->fd, status, NULL, 0) == 0;
+    if (status) {
+        rc_session_error(s, h->op, status, error_size(h, p));
+        return rc_reply(s->fd, status, NULL, 0) == 0;
+    }
     if (h->op == OP_BYE) return 0;
     if (h->op == OP_HELLO) {
+        uint32_t pid;
+        memcpy(&pid, p, sizeof pid);
+        rc_session_set_pid(s, pid);
         s->greeted = 1;
         return rc_reply(s->fd, RC_SUCCESS, NULL, 0) == 0;
     }
@@ -162,7 +174,7 @@ int rc_dispatch(rc_session *s, const rc_req_hdr *h, const void *p)
     }
 
     rc_job job;
-    if (rc_scheduler_enter(s->scheduler, &job, 0)) {
+    if (rc_session_job_begin(s, &job, 0)) {
         free(slots); free(output);
         rc_reply(s->fd, RC_INITIALIZATION_ERROR, NULL, 0);
         return 0;
@@ -230,6 +242,7 @@ int rc_dispatch(rc_session *s, const rc_req_hdr *h, const void *p)
     if (!status) status = completion;
     if (status) s->failed = 1;
     rc_session_job_done(s, &job);
+    if (status) rc_session_error(s, h->op, status, error_size(h, p));
     free(slots);
 
     const void *reply_data = NULL;

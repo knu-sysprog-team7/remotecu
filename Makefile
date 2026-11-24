@@ -25,11 +25,11 @@ CLIENT_HEADERS = $(wildcard client/*.h) protocol.h common/io.h common/monitor.h
 libremotecuda.so: $(CLIENT_SRCS) $(CLIENT_HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden $(LDFLAGS) -shared -fPIC -o $@ $(CLIENT_SRCS) -pthread
 
-rcuda-server: server/main.c server/gpu.c $(SERVER_CORE) $(SERVER_HEADERS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) -I$(CUDA_HOME)/include $(LDFLAGS) -o $@ server/main.c server/gpu.c $(SERVER_CORE) -L$(CUDA_HOME)/lib64 -lcuda
+rcuda-server: server/main.c server/monitor.c server/gpu.c $(SERVER_CORE) $(SERVER_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) -I$(CUDA_HOME)/include $(LDFLAGS) -o $@ server/main.c server/monitor.c server/gpu.c $(SERVER_CORE) -L$(CUDA_HOME)/lib64 -lcuda
 
 # 모니터(curses). CUDA 없이 빌드된다.
-rcuda-top: tools/rcuda-top.c protocol.h common/monitor.h
+rcuda-top: tools/rcuda-top.c protocol.h common/monitor.h common/io.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tools/rcuda-top.c -lncurses
 
 vecadd: tests/vecadd.cu
@@ -52,8 +52,8 @@ test: .test-bin/test_resource .test-bin/test_scheduler .test-bin/test_protocol
 	./.test-bin/test_scheduler
 	./.test-bin/test_protocol
 
-.test-bin/rcuda-server-mock: server/main.c tests/server/mock_gpu.c tests/server/mock_gpu.h $(SERVER_CORE) $(SERVER_HEADERS) | .test-bin
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) $(LDFLAGS) -o $@ server/main.c tests/server/mock_gpu.c $(SERVER_CORE)
+.test-bin/rcuda-server-mock: server/main.c server/monitor.c tests/server/mock_gpu.c tests/server/mock_gpu.h $(SERVER_CORE) $(SERVER_HEADERS) | .test-bin
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) $(LDFLAGS) -o $@ server/main.c server/monitor.c tests/server/mock_gpu.c $(SERVER_CORE)
 
 mock-server: .test-bin/rcuda-server-mock
 test-network: client mock-server

@@ -1,28 +1,33 @@
-/* rcuda-top.c — RemoteCU 모니터 (클라이언트 화면)
+/* rcuda-top.c — RemoteCU 모니터 (서버 화면, 클라이언트 화면)
  *
  * 사용법:
+ *   rcuda-top server [호스트:포트]        (기본: 127.0.0.1:9998, 서버를 --monitor 9998로 실행)
  *   rcuda-top client [소켓 경로]          (기본: $RCUDA_MONITOR, 없으면 /tmp/rcuda-top.sock)
  *   RCUDA_MONITOR=<같은 경로> LD_PRELOAD=./libremotecuda.so ./vecadd
  *
- * libremotecuda.so가 서버 요청마다 보내는 기록(common/monitor.h)을 UNIX datagram 소켓으로 받아
- * 호출 종류별 누적과 최근 호출 목록을 curses 화면에 보여 준다.
+ * 서버 화면: 갱신할 때마다 서버의 모니터 포트에 OP_STATS를 보내 모든 세션의 상태
+ *   (RUN/WAIT/IDLE, GPU 메모리, 작업 수, FIFO 대기·실행 시간)를 받아 표로 그리고,
+ *   OP_EVENTS로 세션의 접속·종료·오류 이벤트를 받아 아래 로그 칸에 쌓는다.
+ * 클라이언트 화면: libremotecuda.so가 서버 요청마다 보내는 기록(common/monitor.h)을
+ *   UNIX datagram 소켓으로 받아 호출 종류별 누적과 최근 호출 목록을 그린다.
  *
  * 이벤트 처리 구조 (7장 이벤트 기반 프로그래밍):
- *   SIGALRM  setitimer 간격 타이머      → tick  : 화면 다시 그리기
- *   SIGIO    키보드·기록 소켓(O_ASYNC)   → input : 키 처리, 기록 읽기
+ *   SIGALRM  setitimer 간격 타이머      → tick  : (서버) OP_STATS 요청, 화면 다시 그리기
+ *   SIGIO    키보드·기록 소켓(O_ASYNC)   → input : 키 처리, (클라이언트) 기록 읽기
  *   SIGUSR1  다른 프로세스의 kill()      → tick  : 즉시 갱신, 보낸 pid 표시
  *   SIGINT, SIGTERM                     → done  : 터미널 복구 후 종료
  * 핸들러는 플래그만 세운다. curses 함수는 시그널 핸들러에서 안전하게 부를 수 없기 때문이다
  * (man 7 signal-safety). 실제 일은 메인 루프가 시그널을 막은 상태(임계 영역)에서 하고,
  * sigsuspend()로 차단 해제와 대기를 한 번에 한다.
  *
- * 키: space 일시정지  s 느리게  f 빠르게  a 앱 선택  c 지우기  q 종료
+ * 키: space 일시정지  s 느리게  f 빠르게  c 지우기  q 종료   (클라이언트 화면: a 앱 선택)
  */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <curses.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -35,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../common/io.h"
 #include "../common/monitor.h"
 #include "../protocol.h"
 
@@ -63,6 +69,8 @@ static int nknames;
 static rc_monitor_rec recent[RECENT]; /* 최근 기록 원형 버퍼 */
 static unsigned long nrecent;         /* 지금까지 받은 기록 수 (버퍼 위치 = nrecent % RECENT) */
 static unsigned long ndropped;        /* 크기가 맞지 않아 버린 datagram */
+static unsigned long srv_nlog;        /* 서버 화면: 지금까지 받은 이벤트 수 (로그 버퍼 위치 = srv_nlog % LOG_KEEP) */
+static unsigned long long ev_lost;    /* 서버 화면: 서버 버퍼가 넘쳐 받지 못한 이벤트 수 */
 
 /* ---- 화면 상태 ---- */
 
@@ -333,16 +341,17 @@ static void draw(const char* path) {
     refresh();   /* 가상 화면을 실제 화면에 한 번에 반영 */
 }
 
-/* 키를 모두 처리한다. 화면을 바로 다시 그려야 하면 1. */
-static int handle_keys(void) {
+/* 키를 모두 처리한다. 화면을 바로 다시 그려야 하면 1. a는 클라이언트 화면에서만 쓴다. */
+static int handle_keys(int client_mode) {
     int redraw = 0, c;
     while ((c = getch()) != ERR) {
         switch (c) {
         case ' ': paused = !paused; redraw = 1; break;
         case 's': if (tick_ms * 2 <= MAX_TICK_MS) { tick_ms *= 2; set_ticker(tick_ms); } redraw = 1; break;
         case 'f': if (tick_ms / 2 >= MIN_TICK_MS) { tick_ms /= 2; set_ticker(tick_ms); } redraw = 1; break;
-        case 'a': case '\t': sel = sel + 1 < napps ? sel + 1 : -1; redraw = 1; break;
+        case 'a': case '\t': if (client_mode) { sel = sel + 1 < napps ? sel + 1 : -1; redraw = 1; } break;
         case 'c':
+            if (!client_mode) { srv_nlog = 0; ev_lost = 0; redraw = 1; break; }   /* 서버 화면: 로그 칸 지우기 */
             for (int i = 0; i < napps; i++) memset(apps[i].ops, 0, sizeof apps[i].ops);
             nrecent = 0; ndropped = 0; redraw = 1;
             break;
@@ -409,16 +418,10 @@ static void install(int sig, void (*fn)(int), const sigset_t* mask) {
     sigaction(sig, &sa, NULL);
 }
 
-static int run_client(const char* path) {
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-        fprintf(stderr, "rcuda-top needs a terminal\n");
-        return 1;
-    }
-    int fd = open_socket(path);
-    if (fd < 0) return 1;
-
+/* 시그널 핸들러를 등록하고 curses를 켠다. 끝나면 네 시그널이 막힌 상태이고, old에 원래 마스크가 남는다. */
+static void start_events(sigset_t* old) {
     /* 시그널 집합: 핸들러의 sa_mask와 메인 루프의 임계 영역에 같이 쓴다 */
-    sigset_t mask, old;
+    sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGALRM);
     sigaddset(&mask, SIGIO);
@@ -438,7 +441,7 @@ static int run_client(const char* path) {
     sa.sa_flags = SA_SIGINFO | SA_RESTART;   /* siginfo_t로 보낸 pid를 받는다 */
     sigaction(SIGUSR1, &sa, NULL);
 
-    sigprocmask(SIG_BLOCK, &mask, &old);     /* 준비가 끝날 때까지 시그널을 미룬다 */
+    sigprocmask(SIG_BLOCK, &mask, old);      /* 준비가 끝날 때까지 시그널을 미룬다 */
 
     initscr();
     cbreak();
@@ -446,7 +449,18 @@ static int run_client(const char* path) {
     curs_set(0);
     keypad(stdscr, TRUE);
     nodelay(stdscr, TRUE);
+}
 
+static int run_client(const char* path) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "rcuda-top needs a terminal\n");
+        return 1;
+    }
+    int fd = open_socket(path);
+    if (fd < 0) return 1;
+
+    sigset_t old;
+    start_events(&old);
     int stdin_flags = enable_async(STDIN_FILENO);
     if (stdin_flags < 0 || enable_async(fd) < 0) {
         endwin();
@@ -464,7 +478,7 @@ static int run_client(const char* path) {
         if (input) {             /* 키를 누르면 일시정지 중에도 바로 다시 그린다 */
             input = 0;
             drain_records(fd);
-            redraw = handle_keys();
+            redraw = handle_keys(1);
         }
         if (tick) {              /* 타이머 갱신은 일시정지 중에는 건너뛴다(기록은 계속 모은다) */
             tick = 0;
@@ -485,12 +499,373 @@ static int run_client(const char* path) {
     return 0;
 }
 
+/* ==== 서버 화면 ==== */
+
+#define MAX_SESS 64
+
+typedef struct {
+    rc_session_stat st;
+    double gpu_pct;        /* 지난 갱신 이후 GPU를 쓴 시간 비율(%). 처음 보는 세션은 -1 */
+} sess_view;
+
+static sess_view sess[MAX_SESS];
+static int nsess;
+static rc_stats_hdr srv_hdr;
+static uint64_t last_fetch_ns;      /* 마지막으로 받은 시각. 0이면 아직 없음 */
+static time_t last_fetch_wall;      /* 같은 시각의 벽시계 값 (화면 표시용) */
+static char srv_error[128];         /* 비어 있으면 연결 정상 */
+
+#define LOG_KEEP 500                /* 화면 로그로 보관할 이벤트 수 */
+#define MAX_EVENTS 256              /* 한 번의 OP_EVENTS 응답에 들어올 수 있는 최대 개수 (서버의 RC_EVENT_KEEP) */
+static rc_event logbuf[LOG_KEEP];
+static uint64_t ev_since;           /* 마지막으로 받은 이벤트 seq. 다음 요청의 since */
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* "host:port"를 TCP로 연결한다. 응답이 늦어도 화면이 멈추지 않게 1초 제한을 둔다. */
+static int connect_monitor(const char* host, const char* port) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int e = getaddrinfo(host, port, &hints, &res);
+    if (e) { snprintf(srv_error, sizeof srv_error, "%s", gai_strerror(e)); return -1; }
+    int fd = -1;
+    for (struct addrinfo* a = res; a; a = a->ai_next) {
+        fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval t = {1, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+        snprintf(srv_error, sizeof srv_error, "connect: %s", strerror(errno));
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+/* 새 목록을 받는다. GPU %는 같은 세션의 지난 값과 비교해 구한다:
+ * (이번 run_ns - 지난 run_ns) / (두 요청 사이의 실제 시간). */
+static void merge_sessions(const rc_session_stat* now, uint32_t n, uint64_t t) {
+    uint64_t dt = last_fetch_ns ? t - last_fetch_ns : 0;
+    sess_view next[MAX_SESS];
+    int nn = 0;
+    for (uint32_t i = 0; i < n && nn < MAX_SESS; i++) {
+        sess_view* v = &next[nn++];
+        v->st = now[i];
+        v->gpu_pct = -1;
+        if (now[i].state == RC_STATE_CLOSED) continue;
+        for (int j = 0; j < nsess; j++) {
+            if (sess[j].st.id != now[i].id) continue;
+            if (dt && now[i].run_ns >= sess[j].st.run_ns)
+                v->gpu_pct = 100.0 * (double)(now[i].run_ns - sess[j].st.run_ns) / (double)dt;
+            break;
+        }
+    }
+    memcpy(sess, next, sizeof(sess_view) * (size_t)nn);
+    nsess = nn;
+}
+
+/* OP_EVENTS 요청 하나: ev_since 뒤의 이벤트를 받아 로그 버퍼에 붙인다. 실패하면 -1. */
+static int fetch_events(int fd) {
+    struct { rc_req_hdr h; uint64_t since; } req = {{OP_EVENTS, 0, sizeof(uint64_t)}, ev_since};
+    rc_resp_hdr resp;
+    static struct { rc_events_hdr hdr; rc_event e[MAX_EVENTS]; } body;
+    if (rc_send_all(fd, &req, sizeof req) || rc_recv_all(fd, &resp, sizeof resp)) {
+        snprintf(srv_error, sizeof srv_error, "lost connection: %s", strerror(errno));
+        return -1;
+    }
+    if (resp.status || resp.len < sizeof body.hdr || resp.len > sizeof body ||
+        rc_recv_all(fd, &body, (size_t)resp.len) ||
+        resp.len != sizeof body.hdr + (uint64_t)body.hdr.nevents * sizeof body.e[0]) {
+        snprintf(srv_error, sizeof srv_error, "bad event reply (status %d)", resp.status);
+        return -1;
+    }
+    if (body.hdr.last_seq < ev_since) {   /* 서버가 다시 시작해 seq가 처음부터: 다음 갱신에 처음부터 받는다 */
+        ev_since = 0;
+        return 0;
+    }
+    ev_lost += body.hdr.lost;
+    for (uint32_t i = 0; i < body.hdr.nevents; i++) {
+        logbuf[srv_nlog++ % LOG_KEEP] = body.e[i];
+        ev_since = body.e[i].seq;
+    }
+    return 0;
+}
+
+/* OP_STATS 요청 하나. 실패하면 연결을 닫고 다음 틱에 다시 연결한다. */
+static void fetch_stats(int* fd, const char* host, const char* port) {
+    if (*fd < 0) {
+        *fd = connect_monitor(host, port);
+        if (*fd < 0) return;
+    }
+    rc_req_hdr req = {OP_STATS, 0, 0};
+    rc_resp_hdr resp;
+    struct { rc_stats_hdr hdr; rc_session_stat s[MAX_SESS]; } body;
+    if (rc_send_all(*fd, &req, sizeof req) || rc_recv_all(*fd, &resp, sizeof resp)) {
+        snprintf(srv_error, sizeof srv_error, "lost connection: %s",
+                 errno == EAGAIN ? "no reply within 1 s" : strerror(errno));
+        goto fail;
+    }
+    if (resp.status || resp.len < sizeof body.hdr || resp.len > sizeof body) {
+        snprintf(srv_error, sizeof srv_error, "bad reply (status %d, %llu bytes) - is this the monitor port?",
+                 resp.status, (unsigned long long)resp.len);
+        goto fail;
+    }
+    if (rc_recv_all(*fd, &body, (size_t)resp.len)) {
+        snprintf(srv_error, sizeof srv_error, "lost connection: %s", strerror(errno));
+        goto fail;
+    }
+    if (resp.len != sizeof body.hdr + (uint64_t)body.hdr.nsessions * sizeof body.s[0]) {
+        snprintf(srv_error, sizeof srv_error, "bad reply length");
+        goto fail;
+    }
+    uint64_t t = mono_ns();
+    srv_hdr = body.hdr;
+    merge_sessions(body.s, body.hdr.nsessions, t);
+    last_fetch_ns = t;
+    last_fetch_wall = time(NULL);
+    srv_error[0] = '\0';
+    if (fetch_events(*fd)) goto fail;
+    return;
+fail:
+    close(*fd);
+    *fd = -1;
+}
+
+static const char* state_label(uint32_t st) {
+    switch (st) {
+    case RC_STATE_IDLE: return "IDLE";
+    case RC_STATE_WAIT: return "WAIT";
+    case RC_STATE_RUN:  return "RUN";
+    case RC_STATE_CLOSED: return "CLOSED";
+    default:            return "?";
+    }
+}
+
+static const char* status_label(int st) {
+    switch (st) {
+    case 1:   return "invalid value";
+    case 2:   return "out of memory";
+    case 3:   return "initialization error";
+    case 98:  return "invalid function";
+    case 999: return "unknown error";
+    default:  return "error";
+    }
+}
+
+/* 이벤트 하나를 한 줄로. 좁은 화면에서는 closed 줄의 대기 시간을 뺀다. */
+static void format_event(char* out, size_t cap, const rc_event* e, int wide) {
+    time_t sec = (time_t)(e->time_ns / 1000000000ULL);
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    char when[16], b1[32], b2[32], b3[32];
+    snprintf(when, sizeof when, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec,
+             (int)(e->time_ns / 1000000ULL % 1000));
+    int n = snprintf(out, cap, "%s  sid %-3llu pid %-7u ", when, (unsigned long long)e->session, e->pid);
+    if (n < 0 || (size_t)n >= cap) return;
+    switch (e->kind) {
+    case RC_EVENT_CONNECT:
+        snprintf(out + n, cap - n, "connected");
+        break;
+    case RC_EVENT_CLOSE:
+        fmt_time(b1, sizeof b1, e->b);
+        fmt_time(b2, sizeof b2, e->c);
+        if (e->d) fmt_bytes(b3, sizeof b3, e->d);
+        else snprintf(b3, sizeof b3, "0 MB");
+        if (wide)
+            snprintf(out + n, cap - n, "closed  jobs %llu  peak %s  wait %s  run %s", (unsigned long long)e->a,
+                     b3, b1, b2);
+        else
+            snprintf(out + n, cap - n, "closed  jobs %llu  peak %s  run %s", (unsigned long long)e->a, b3, b2);
+        break;
+    case RC_EVENT_ERROR:
+        fmt_bytes(b1, sizeof b1, e->a);
+        if (e->status == 1 || e->status == 2 || e->status == 3 || e->status == 98 || e->status == 999)
+            snprintf(out + n, cap - n, "ERROR   %s %s: %s", op_label(e->op), b1, status_label(e->status));
+        else
+            snprintf(out + n, cap - n, "ERROR   %s %s: status %d", op_label(e->op), b1, e->status);
+        break;
+    default:
+        snprintf(out + n, cap - n, "event %u", e->kind);
+    }
+}
+
+/* 화면 배치 (위에서부터):
+ *   0 제목, 1 요약, 3 표 머리, 4.. 세션 행, 빈 줄, EVENTS 머리, 로그 행 ..., LINES-2 범례, LINES-1 키 안내
+ * 세션 행과 로그 행은 남은 높이를 나눠 쓴다. 폭이 106칸보다 좁으면 메모리 막대를 빼고 열을 줄인다. */
+static void draw_server(const char* target) {
+    char b1[32], b2[32], when[32] = "-";
+    int wide = COLS >= 106;
+    erase();
+    mvhline(0, 0, ' ' | A_REVERSE, COLS);
+    put(0, 1, A_REVERSE, "RemoteCU server monitor   %s   refresh %d ms%s", target, tick_ms,
+        paused ? "   [PAUSED]" : "");
+
+    uint64_t used = 0;
+    int live = 0;
+    for (int i = 0; i < nsess; i++)
+        if (sess[i].st.state != RC_STATE_CLOSED) { used += sess[i].st.used; live++; }
+    if (last_fetch_ns) {
+        struct tm tm;
+        localtime_r(&last_fetch_wall, &tm);
+        strftime(when, sizeof when, "%H:%M:%S", &tm);
+    }
+    if (used) fmt_bytes(b1, sizeof b1, used);
+    else snprintf(b1, sizeof b1, "0 MB");
+    if (srv_error[0]) put(1, 1, A_BOLD, "%s   (retrying every refresh)", srv_error);
+    else if (wide) put(1, 1, 0, "sessions %d/%u   waiting in FIFO %u   GPU memory in use %s   updated %s", live,
+                       srv_hdr.max_clients, srv_hdr.queue_len, b1, when);
+    else put(1, 1, 0, "sessions %d/%u  FIFO %u  GPU mem %s  at %s", live, srv_hdr.max_clients, srv_hdr.queue_len,
+             b1, when);
+
+    /* 높이 나누기: 로그 칸에 남은 높이의 1/3 이상(최소 3줄)을 남긴다 */
+    int body_top = 4, body_bottom = LINES - 3;          /* 세션 행부터 로그 마지막 행까지 */
+    int room = body_bottom - body_top + 1 - 2;          /* 빈 줄 + EVENTS 머리 제외 */
+    int min_log = room / 3 > 3 ? room / 3 : 3;
+    int sess_rows = nsess ? nsess : 1;
+    if (sess_rows > room - min_log) sess_rows = room - min_log > 1 ? room - min_log : 1;
+
+    int y = 3;
+    if (wide)
+        put(y++, 1, A_BOLD, "%4s %8s  %-6s  %-30s %6s %9s %6s %10s %10s", "SID", "PID", "STATE", "GPU MEMORY",
+            "ALLOCS", "JOBS", "GPU %", "AVG WAIT", "AVG RUN");
+    else
+        put(y++, 1, A_BOLD, "%4s %7s %-6s %12s %6s %7s %5s %9s %9s", "SID", "PID", "STATE", "GPU MEMORY", "ALLOCS",
+            "JOBS", "GPU%", "AVG WAIT", "AVG RUN");
+    for (int i = 0; i < nsess && i < sess_rows; i++) {
+        if (i == sess_rows - 1 && nsess > sess_rows) {
+            put(y++, 1, A_DIM, "  ... %d more sessions (make the terminal taller)", nsess - i);
+            break;
+        }
+        const rc_session_stat* s = &sess[i].st;
+        double frac = s->quota ? (double)s->used / (double)s->quota : 0;
+        char mem[48], pct[16];
+        if (wide) {
+            char bar[11];
+            int fill = (int)(frac * 10 + 0.5);
+            for (int k = 0; k < 10; k++) bar[k] = k < fill ? '#' : '.';
+            bar[10] = '\0';
+            snprintf(mem, sizeof mem, "%6.1f/%3.0f MB [%s] %3.0f%%", s->used / 1048576.0, s->quota / 1048576.0,
+                     bar, frac * 100);
+        } else {
+            snprintf(mem, sizeof mem, "%5.1f/%3.0f MB", s->used / 1048576.0, s->quota / 1048576.0);
+        }
+        if (sess[i].gpu_pct < 0) snprintf(pct, sizeof pct, "-");
+        else snprintf(pct, sizeof pct, "%.0f", sess[i].gpu_pct > 100 ? 100 : sess[i].gpu_pct);
+        fmt_time(b1, sizeof b1, s->jobs ? s->wait_ns / s->jobs : 0);
+        fmt_time(b2, sizeof b2, s->jobs ? s->run_ns / s->jobs : 0);
+        int attr = s->state == RC_STATE_RUN ? A_BOLD | A_REVERSE
+                 : s->state == RC_STATE_CLOSED || s->state == RC_STATE_IDLE ? A_DIM : 0;
+        if (wide)
+            put(y++, 1, attr, "%4llu %8u  %-6s  %-30s %6llu %9llu %6s %10s %10s", (unsigned long long)s->id,
+                s->pid, state_label(s->state), mem, (unsigned long long)s->nallocs, (unsigned long long)s->jobs,
+                pct, b1, b2);
+        else
+            put(y++, 1, attr, "%4llu %7u %-6s %12s %6llu %7llu %5s %9s %9s", (unsigned long long)s->id, s->pid,
+                state_label(s->state), mem, (unsigned long long)s->nallocs, (unsigned long long)s->jobs, pct, b1,
+                b2);
+    }
+    if (!nsess) put(y++, 1, A_DIM, "%s", srv_error[0] ? "" : "no sessions - run an app with LD_PRELOAD=./libremotecuda.so");
+
+    /* 로그 칸: 가장 새 이벤트가 맨 아래 */
+    int log_head = body_top + sess_rows + 1;
+    char lost[80] = "";
+    if (ev_lost) snprintf(lost, sizeof lost, "   (%llu not received: server log overflowed)", ev_lost);
+    put(log_head, 1, A_BOLD, "EVENTS%s", lost);
+    int rows = body_bottom - log_head;
+    unsigned long have = srv_nlog < LOG_KEEP ? srv_nlog : LOG_KEEP;
+    unsigned long show = have < (unsigned long)(rows > 0 ? rows : 0) ? have : (unsigned long)(rows > 0 ? rows : 0);
+    for (unsigned long k = 0; k < show; k++) {
+        const rc_event* e = &logbuf[(srv_nlog - show + k) % LOG_KEEP];
+        char line[200];
+        format_event(line, sizeof line, e, wide);
+        put(log_head + 1 + (int)k, 1, e->kind == RC_EVENT_ERROR ? A_BOLD : 0, "%s", line);
+    }
+    if (!have) put(log_head + 1, 1, A_DIM, "no events yet");
+
+    if (wide)
+        put(LINES - 2, 1, A_DIM, "RUN: using the GPU now  WAIT: queued in FIFO  IDLE: no request  "
+            "CLOSED: ended, kept 5 s, memory = peak");
+    else
+        put(LINES - 2, 1, A_DIM, "RUN=on GPU  WAIT=in FIFO  IDLE=no request  CLOSED=ended (memory=peak)");
+
+    char extra[64] = "";
+    if (usr1_pid) snprintf(extra, sizeof extra, "   SIGUSR1 from pid %d", (int)usr1_pid);
+    mvhline(LINES - 1, 0, ' ' | A_REVERSE, COLS);
+    put(LINES - 1, 1, A_REVERSE, "[space] pause  [s] slower  [f] faster  [c] clear log  [q] quit%s", extra);
+    refresh();
+}
+
+static int run_server(const char* target) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "rcuda-top needs a terminal\n");
+        return 1;
+    }
+    /* "host:port" / "port" 나누기. IPv6 주소는 "[::1]:9998" */
+    char host[256] = "127.0.0.1", port[16] = "9998";
+    const char* colon = strrchr(target, ':');
+    if (target[0] == '[') {
+        const char* close_br = strchr(target, ']');
+        if (!close_br || close_br[1] != ':') { fprintf(stderr, "bad address %s\n", target); return 2; }
+        snprintf(host, sizeof host, "%.*s", (int)(close_br - target - 1), target + 1);
+        snprintf(port, sizeof port, "%s", close_br + 2);
+    } else if (colon) {
+        snprintf(host, sizeof host, "%.*s", (int)(colon - target), target);
+        snprintf(port, sizeof port, "%s", colon + 1);
+    } else {
+        snprintf(port, sizeof port, "%s", target);
+    }
+
+    sigset_t old;
+    start_events(&old);
+    int stdin_flags = enable_async(STDIN_FILENO);   /* 서버 화면에서 SIGIO는 키보드에서만 온다 */
+    if (stdin_flags < 0) {
+        endwin();
+        perror("fcntl O_ASYNC");
+        return 1;
+    }
+    char shown[300];
+    snprintf(shown, sizeof shown, strchr(host, ':') ? "[%s]:%s" : "%s:%s", host, port);
+    int fd = -1;
+    set_ticker(tick_ms);
+
+    /* 클라이언트 화면과 같은 구조: 임계 영역에서 일하고 sigsuspend에서만 시그널을 받는다 */
+    while (!done) {
+        int redraw = 0;
+        if (input) {
+            input = 0;
+            redraw = handle_keys(0);
+        }
+        if (tick) {              /* 일시정지 중에는 요청도 보내지 않는다(화면이 멈춘 그대로) */
+            tick = 0;
+            if (!paused) { fetch_stats(&fd, host, port); redraw = 1; }
+        }
+        if (redraw && !done) draw_server(shown);
+        if (!done) sigsuspend(&old);
+    }
+
+    set_ticker(0);
+    endwin();
+    fcntl(STDIN_FILENO, F_SETFL, stdin_flags);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    if (fd >= 0) close(fd);
+    return 0;
+}
+
 static void usage(const char* prog) {
     fprintf(stderr,
-            "usage: %s client [socket path]\n"
+            "usage: %s server [host:port]    (default 127.0.0.1:9998; start the server with --monitor 9998)\n"
+            "       %s client [socket path]\n"
             "  default path: $%s, or %s\n"
             "  then run apps with %s=<same path> LD_PRELOAD=./libremotecuda.so ./app\n",
-            prog, RC_MONITOR_ENV, RC_MONITOR_DEFAULT_PATH, RC_MONITOR_ENV);
+            prog, prog, RC_MONITOR_ENV, RC_MONITOR_DEFAULT_PATH, RC_MONITOR_ENV);
 }
 
 int main(int argc, char** argv) {
@@ -499,10 +874,8 @@ int main(int argc, char** argv) {
         if (!path || !*path) path = RC_MONITOR_DEFAULT_PATH;
         return run_client(path);
     }
-    if (argc >= 2 && strcmp(argv[1], "server") == 0) {
-        fprintf(stderr, "server mode is not implemented yet (needs OP_STATS on the server)\n");
-        return 2;
-    }
+    if (argc >= 2 && strcmp(argv[1], "server") == 0 && argc <= 3)
+        return run_server(argc == 3 ? argv[2] : "127.0.0.1:9998");
     usage(argv[0]);
     return 2;
 }

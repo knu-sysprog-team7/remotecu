@@ -6,6 +6,7 @@
 #include "connection.h"
 #include "gpu.h"
 #include "monitor.h"
+#include "local_monitor.h"
 
 static volatile sig_atomic_t stopping;
 static void stop_server(int signal_number) { (void)signal_number; stopping = 1; }
@@ -45,11 +46,17 @@ int main(int argc, char **argv)
     rc_scheduler scheduler;
     int error = rc_scheduler_init(&scheduler);
     if (error) { fprintf(stderr, "scheduler init: %s\n", strerror(error)); return 1; }
-    if (monitor_port && rc_monitor_start((unsigned short)monitor_port, &stopping)) {
+    if (monitor_port && rc_monitor_start((unsigned short)monitor_port, &scheduler, &stopping)) {
         rc_scheduler_destroy(&scheduler);
         return 1;
     }
+    rc_local_monitor_log_open();
+    const char *local_socket = getenv("RCUDA_MONITOR_SOCK");
+    if (local_socket && *local_socket && rc_local_monitor_start(&scheduler, &stopping, (unsigned)port, (unsigned)monitor_port))
+        fprintf(stderr, "local TUI socket unavailable: %s\n", strerror(errno));
     int result = rc_connection_run((unsigned short)port, &scheduler, &stopping);
+    rc_local_monitor_stop();
+    rc_local_monitor_log_close();
     rc_monitor_stop();
     rc_scheduler_destroy(&scheduler);
     return result ? 1 : 0;

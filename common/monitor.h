@@ -8,6 +8,10 @@
 #define RC_MONITOR_H
 
 #include <stdint.h>
+#include "../protocol.h"
+
+#define RC_CALL_TYPES (OP_SYNC + 1)
+#define RC_RECENT_CALLS 32
 
 #define RC_MONITOR_ENV          "RCUDA_MONITOR"
 #define RC_MONITOR_DEFAULT_PATH "/tmp/rcuda-top.sock"

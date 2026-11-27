@@ -12,6 +12,7 @@
 
 #include "../common/io.h"
 #include "session.h"
+#include "local_monitor.h"
 
 #define RC_MONITOR_CLIENTS 8
 
@@ -19,6 +20,7 @@ static pthread_t thread;
 static int listener = -1, started;
 static volatile int quit;
 static const volatile sig_atomic_t *stop_flag;
+static rc_scheduler *monitor_scheduler;
 
 static int reply_stats(int fd)
 {
@@ -52,6 +54,12 @@ static int serve_one(int fd)
     rc_req_hdr h;
     if (rc_recv_all(fd, &h, sizeof h)) return -1;
     if (h.op == OP_STATS && !h.len && !h.reserved) return reply_stats(fd);
+    if (h.op == OP_MONITOR_DETAIL && !h.len && !h.reserved) {
+        rc_monitor_detail body;
+        rc_local_monitor_detail(monitor_scheduler, &body);
+        rc_resp_hdr response = {RC_SUCCESS, 0, sizeof body};
+        return rc_send_all(fd, &response, sizeof response) || rc_send_all(fd, &body, sizeof body) ? -1 : 0;
+    }
     if (h.op == OP_EVENTS && h.len == 8 && !h.reserved) {
         uint64_t since;
         if (rc_recv_all(fd, &since, sizeof since)) return -1;
@@ -101,7 +109,8 @@ static void *monitor_main(void *unused)
     return NULL;
 }
 
-int rc_monitor_start(unsigned short port, const volatile sig_atomic_t *stopping)
+int rc_monitor_start(unsigned short port, rc_scheduler *scheduler,
+                     const volatile sig_atomic_t *stopping)
 {
     listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) { perror("monitor socket"); return -1; }
@@ -120,6 +129,7 @@ int rc_monitor_start(unsigned short port, const volatile sig_atomic_t *stopping)
         return -1;
     }
     stop_flag = stopping;
+    monitor_scheduler = scheduler;
     int error = pthread_create(&thread, NULL, monitor_main, NULL);
     if (error) {
         fprintf(stderr, "monitor pthread_create: %s\n", strerror(error));

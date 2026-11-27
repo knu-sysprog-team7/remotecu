@@ -24,12 +24,14 @@
 #include "../common/io.h"
 #include "../common/monitor.h"
 #include "internal.h"
+#include "metrics.h"
 
 static int g_sock = -1;                                    /* 서버와 연결된 소켓 하나 */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER; /* 요청-응답 쌍이 섞이지 않게 */
 
 static int g_mon = -1;                 /* 모니터로 기록을 보내는 소켓. RCUDA_MONITOR가 없으면 -1 */
 static struct sockaddr_un g_mon_addr;  /* 모니터 소켓 경로 */
+static char monitor_endpoint[sizeof ((rc_monitor_rec *)0)->name];
 
 void rc_lock(void) { pthread_mutex_lock(&g_lock); }
 void rc_unlock(void) { pthread_mutex_unlock(&g_lock); }
@@ -41,6 +43,12 @@ void rc_unlock(void) { pthread_mutex_unlock(&g_lock); }
 void rc_die(const char* msg) {
     fprintf(stderr, "[remotecuda] fatal: %s\n", msg);
     exit(1);
+}
+
+static _Noreturn void rc_connection_die(const char *message)
+{
+    rc_metric_connection("FAILED");
+    rc_die(message);
 }
 
 /* ---- 모니터 기록 ---- */
@@ -67,9 +75,8 @@ static void monitor_open_locked(void) {
 /* 기록 하나를 보낸다. 모니터가 꺼져 있거나 버퍼가 차면 그 기록은 버린다.
  * datagram 소켓은 연결이 없으므로 모니터가 종료돼도 SIGPIPE가 생기지 않는다.
  * 앱이 보는 errno가 바뀌지 않게 저장했다가 되돌린다. */
-static void monitor_send_locked(uint32_t op, const void* a, size_t na, const void* b, size_t nb,
+static rc_monitor_rec monitor_record(uint32_t op, const void* a, size_t na, const void* b, size_t nb,
                                 int status, uint64_t bytes, uint64_t start, uint64_t dur) {
-    int saved_errno = errno;
     rc_monitor_rec r;
     memset(&r, 0, sizeof r);
     r.pid = (uint32_t)getpid();
@@ -78,7 +85,9 @@ static void monitor_send_locked(uint32_t op, const void* a, size_t na, const voi
     r.bytes = bytes;
     r.start_ns = start;
     r.dur_ns = dur;
-    if (op == OP_REGISTER_FUNC && na >= 2 * sizeof(uint32_t)) {
+    if (op == OP_HELLO) {
+        snprintf(r.name, sizeof r.name, "%s", monitor_endpoint);
+    } else if (op == OP_REGISTER_FUNC && na >= 2 * sizeof(uint32_t)) {
         memcpy(&r.func_id, (const char*)a + sizeof(uint32_t), sizeof r.func_id); /* {module_id, func_id} */
         size_t n = nb ? nb - 1 : 0;                                              /* 이름 끝의 '\0' 제외 */
         if (n > sizeof r.name - 1) n = sizeof r.name - 1;
@@ -91,7 +100,13 @@ static void monitor_send_locked(uint32_t op, const void* a, size_t na, const voi
                  (unsigned long long)lh.grid[0] * lh.grid[1] * lh.grid[2],
                  (unsigned long long)lh.block[0] * lh.block[1] * lh.block[2]);
     }
-    (void)sendto(g_mon, &r, sizeof r, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr*)&g_mon_addr,
+    return r;
+}
+
+static void monitor_send_locked(const rc_monitor_rec *r)
+{
+    int saved_errno = errno;
+    (void)sendto(g_mon, r, sizeof *r, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr*)&g_mon_addr,
                  sizeof g_mon_addr);
     errno = saved_errno;
 }
@@ -99,23 +114,31 @@ static void monitor_send_locked(uint32_t op, const void* a, size_t na, const voi
 int rc_call_locked(uint32_t op, const void* a, size_t na, const void* b, size_t nb, void* out,
                    size_t out_cap, uint64_t* out_len) {
     uint64_t start = 0, t0 = 0;
-    if (g_mon >= 0) {
+    int metrics = rc_metric_enabled();
+    if (metrics) rc_metric_start(op);
+    if (metrics || g_mon >= 0)
         start = now_ns(CLOCK_REALTIME);  /* 화면에 보여 줄 시각 */
-        t0 = now_ns(CLOCK_MONOTONIC);    /* 걸린 시간 측정용: 시계를 바꿔도 거꾸로 가지 않는다 */
-    }
+    if (metrics || g_mon >= 0) t0 = now_ns(CLOCK_MONOTONIC);
     rc_req_hdr h = {op, 0, (uint64_t)(na + nb)};
     if (rc_send_all(g_sock, &h, sizeof h) || (na && rc_send_all(g_sock, a, na)) ||
         (nb && rc_send_all(g_sock, b, nb)))
-        rc_die("send failed (server down?)");
+        rc_connection_die("send failed (server down?)");
 
     rc_resp_hdr r;
-    if (rc_recv_all(g_sock, &r, sizeof r)) rc_die("recv failed (server down?)");
-    if (r.len > out_cap) rc_die("response larger than expected");
-    if (r.len && rc_recv_all(g_sock, out, r.len)) rc_die("recv failed");
+    if (rc_recv_all(g_sock, &r, sizeof r)) rc_connection_die("recv failed (server down?)");
+    if (r.len > out_cap) rc_connection_die("response larger than expected");
+    if (r.len && rc_recv_all(g_sock, out, r.len)) rc_connection_die("recv failed");
     if (out_len) *out_len = r.len;
-    if (g_mon >= 0)
-        monitor_send_locked(op, a, na, b, nb, r.status, na + nb + r.len, start,
-                            now_ns(CLOCK_MONOTONIC) - t0);
+    if (metrics || g_mon >= 0) {
+        uint64_t elapsed = now_ns(CLOCK_MONOTONIC) - t0;
+        rc_monitor_rec record = monitor_record(op, a, na, b, nb, r.status, na + nb + r.len, start, elapsed);
+        if (g_mon >= 0) monitor_send_locked(&record);
+        if (metrics) {
+            /* H2D payload and D2H data exclude pointer fields and wire headers. */
+            size_t bytes = op == OP_MEMCPY_H2D ? nb : op == OP_MEMCPY_D2H ? (size_t)r.len : 0;
+            rc_metric_end(&record, na + nb + sizeof h, (size_t)r.len + sizeof r, bytes);
+        }
+    }
     return r.status;
 }
 
@@ -127,7 +150,7 @@ static void parse_server(char* host, size_t host_cap, char* port, size_t port_ca
     if (!env) return;
     const char* colon = strrchr(env, ':');
     size_t hlen = colon ? (size_t)(colon - env) : strlen(env);
-    if (hlen >= host_cap) rc_die("RCUDA_SERVER is too long");
+    if (hlen >= host_cap) rc_connection_die("RCUDA_SERVER is too long");
     memcpy(host, env, hlen);
     host[hlen] = '\0';
     if (colon) snprintf(port, port_cap, "%s", colon + 1);
@@ -138,12 +161,13 @@ void rc_connect_locked(void) {
 
     char host[256], port[16];
     parse_server(host, sizeof host, port, sizeof port);
+    rc_metric_server(host, port);
 
     struct addrinfo hints, *res, *ai;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;      // IPv4든 IPv6든 상관없음
     hints.ai_socktype = SOCK_STREAM;  // TCP
-    if (getaddrinfo(host, port, &hints, &res) != 0) rc_die("getaddrinfo failed");
+    if (getaddrinfo(host, port, &hints, &res) != 0) rc_connection_die("getaddrinfo failed");
     for (ai = res; ai; ai = ai->ai_next) {
         int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
@@ -155,16 +179,18 @@ void rc_connect_locked(void) {
         close(fd);
     }
     freeaddrinfo(res);
-    if (g_sock < 0) rc_die("cannot connect to server (check RCUDA_SERVER)");
+    if (g_sock < 0) rc_connection_die("cannot connect to server (check RCUDA_SERVER)");
 
     int one = 1; /* 작은 요청이 Nagle 알고리즘 때문에 지연되지 않게 */
     setsockopt(g_sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
+    snprintf(monitor_endpoint, sizeof monitor_endpoint, "%.69s:%s", host, port);
     monitor_open_locked(); /* HELLO부터 기록되도록 첫 요청 전에 연다 */
 
     uint32_t pid = (uint32_t)getpid();
     if (rc_call_locked(OP_HELLO, &pid, sizeof pid, NULL, 0, NULL, 0, NULL) != cudaSuccess)
-        rc_die("server rejected HELLO");
+        rc_connection_die("server rejected HELLO");
+    rc_metric_connection("CONNECTED");
 }
 
 int rc_call(uint32_t op, const void* a, size_t na, const void* b, size_t nb, void* out,
@@ -184,9 +210,11 @@ __attribute__((destructor)) static void rc_fini(void) {
         rc_send_all(g_sock, &h, sizeof h);
         close(g_sock);
         g_sock = -1;
+        rc_metric_connection("CLOSED");
     }
     if (g_mon >= 0) { /* BYE는 응답이 없으므로 시간 0으로 기록해 모니터에 종료를 알린다 */
-        monitor_send_locked(OP_BYE, NULL, 0, NULL, 0, 0, 0, now_ns(CLOCK_REALTIME), 0);
+        rc_monitor_rec record = monitor_record(OP_BYE, NULL, 0, NULL, 0, 0, 0, now_ns(CLOCK_REALTIME), 0);
+        monitor_send_locked(&record);
         close(g_mon);
         g_mon = -1;
     }

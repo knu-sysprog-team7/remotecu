@@ -32,6 +32,7 @@ enum rc_op {
     OP_SYNC,             /* 보조: cudaDeviceSynchronize                                */
     OP_STATS,            /* 모니터 포트 전용: payload 없음 → 응답 rc_stats_hdr, rc_session_stat[] */
     OP_EVENTS,           /* 모니터 포트 전용: payload = uint64 since → 응답 rc_events_hdr, rc_event[] */
+    OP_MONITOR_DETAIL,   /* 모니터 포트 전용: 요청 수와 FIFO 순서 */
 };
 
 typedef struct { uint32_t op;     uint32_t reserved; uint64_t len; } rc_req_hdr;
@@ -96,5 +97,16 @@ _Static_assert(sizeof(rc_events_hdr) == 16, "rc_events_hdr must stay 16 bytes");
 _Static_assert(sizeof(rc_event) == 72, "rc_event must stay 72 bytes");
 _Static_assert(sizeof(rc_stats_hdr) == 16, "rc_stats_hdr must stay 16 bytes");
 _Static_assert(sizeof(rc_session_stat) == 64, "rc_session_stat must stay 64 bytes");
+
+#define RC_MONITOR_DETAIL_MAX 16
+typedef struct {
+    uint64_t id, requests;
+} rc_session_requests;
+typedef struct {
+    uint32_t nsessions, nqueued;
+    rc_session_requests sessions[RC_MONITOR_DETAIL_MAX];
+    uint64_t queue[RC_MONITOR_DETAIL_MAX];
+} rc_monitor_detail;
+_Static_assert(sizeof(rc_monitor_detail) == 392, "rc_monitor_detail must stay 392 bytes");
 
 #endif

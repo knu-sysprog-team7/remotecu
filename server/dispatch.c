@@ -2,7 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../common/io.h"
+#include "../common/monitor_format.h"
 #include "dispatch.h"
+#include "local_monitor.h"
 
 static uint64_t u64_at(const void *payload, size_t offset)
 {
@@ -242,6 +244,8 @@ int rc_dispatch(rc_session *s, const rc_req_hdr *h, const void *p)
     if (!status) status = completion;
     if (status) s->failed = 1;
     rc_session_job_done(s, &job);
+    rc_local_monitor_job(s->id, rc_operation_name(h->op), status,
+                         job.started_ns - job.queued_ns, job.finished_ns - job.started_ns);
     if (status) rc_session_error(s, h->op, status, error_size(h, p));
     free(slots);
 

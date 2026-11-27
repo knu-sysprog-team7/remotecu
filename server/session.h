@@ -17,6 +17,7 @@ typedef struct rc_session {
     int listed;
     uint32_t pid, state;
     uint64_t used, nallocs;      /* copies of resources.used/nallocs taken after each job */
+    uint64_t active_since_ns;  /* scheduler start of the running job */
     uint64_t peak_used, peak_allocs; /* largest values seen, reported for CLOSED sessions */
 } rc_session;
 
@@ -35,6 +36,9 @@ void rc_session_set_pid(rc_session *s, uint32_t pid);
 #define RC_CLOSED_KEEP 16
 #define RC_STATS_MAX (RC_MAX_CLIENTS + RC_CLOSED_KEEP)
 uint32_t rc_session_snapshot(rc_session_stat *out, uint32_t max, uint32_t *queue_len);
+/* Local monitor can include the active job in its busy-time sample. */
+uint32_t rc_session_sample(rc_session_stat *out, uint64_t *busy_ns, uint32_t max,
+                           uint32_t *queue_len, uint64_t *sample_ns);
 /* Event log for the monitor: connect (at HELLO), close (in cleanup) and failed requests. */
 #define RC_EVENT_KEEP 256
 void rc_session_error(rc_session *s, uint32_t op, int status, uint64_t size);

@@ -31,10 +31,11 @@ static void unlink_job(rc_scheduler *s, rc_job *j)
     j->next = NULL;
 }
 
-int rc_scheduler_enter(rc_scheduler *s, rc_job *j, int cleanup)
+int rc_scheduler_enter_for(rc_scheduler *s, rc_job *j, int cleanup, uint64_t owner_id)
 {
     memset(j, 0, sizeof *j);
     j->state = RC_JOB_WAITING;
+    j->owner_id = owner_id;
     j->queued_ns = now_ns();
     pthread_mutex_lock(&s->mutex);
     if (s->tail) s->tail->next = j;
@@ -58,6 +59,11 @@ int rc_scheduler_enter(rc_scheduler *s, rc_job *j, int cleanup)
     j->started_ns = now_ns();
     pthread_mutex_unlock(&s->mutex);
     return 0;
+}
+
+int rc_scheduler_enter(rc_scheduler *s, rc_job *j, int cleanup)
+{
+    return rc_scheduler_enter_for(s, j, cleanup, 0);
 }
 
 void rc_scheduler_leave(rc_scheduler *s, rc_job *j)

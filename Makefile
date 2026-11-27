@@ -7,8 +7,8 @@ CPPFLAGS  ?=
 CFLAGS    ?= -O2 -g -Wall -Wextra
 LDFLAGS   ?=
 SERVER_FLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -pthread
-SERVER_CORE = server/connection.c server/session.c server/dispatch.c server/resource.c server/scheduler.c
-SERVER_HEADERS = $(wildcard server/*.h) protocol.h common/io.h
+SERVER_CORE = server/connection.c server/session.c server/dispatch.c server/resource.c server/scheduler.c server/local_monitor.c
+SERVER_HEADERS = $(wildcard server/*.h) protocol.h common/io.h common/monitor_format.h
 TEST_FLAGS = $(SERVER_FLAGS) -UNDEBUG
 MOCK_IO_FLAGS = -Dsend=rc_test_send -Drecv=rc_test_recv
 
@@ -18,8 +18,8 @@ server: rcuda-server
 example: vecadd
 top: rcuda-top
 
-CLIENT_SRCS = client/connection.c client/error.c client/registry.c client/memory.c client/launch.c client/device.c
-CLIENT_HEADERS = $(wildcard client/*.h) protocol.h common/io.h common/monitor.h
+CLIENT_SRCS = client/connection.c client/error.c client/registry.c client/memory.c client/launch.c client/device.c client/metrics.c
+CLIENT_HEADERS = $(wildcard client/*.h) protocol.h common/io.h common/monitor.h common/process_identity.h
 
 # -fvisibility=hidden: EXPORT 표시한 CUDA 함수만 공개하고 내부 rc_* 함수는 숨긴다.
 libremotecuda.so: $(CLIENT_SRCS) $(CLIENT_HEADERS)
@@ -29,8 +29,8 @@ rcuda-server: server/main.c server/monitor.c server/gpu.c $(SERVER_CORE) $(SERVE
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SERVER_FLAGS) -I$(CUDA_HOME)/include $(LDFLAGS) -o $@ server/main.c server/monitor.c server/gpu.c $(SERVER_CORE) -L$(CUDA_HOME)/lib64 -lcuda
 
 # 모니터(curses). CUDA 없이 빌드된다.
-rcuda-top: tools/rcuda-top.c protocol.h common/monitor.h common/io.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tools/rcuda-top.c -lncurses
+rcuda-top: tools/rcuda-top.c protocol.h common/monitor.h common/io.h common/monitor_format.h common/process_identity.h tui/theme.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -D_XOPEN_SOURCE_EXTENDED -o $@ tools/rcuda-top.c -lncursesw
 
 vecadd: tests/vecadd.cu
 	$(NVCC) -cudart shared $(if $(strip $(ARCH)),-arch=$(ARCH)) -o $@ tests/vecadd.cu
@@ -59,8 +59,24 @@ mock-server: .test-bin/rcuda-server-mock
 test-network: client mock-server
 	$(PYTHON) tests/server/test_network.py
 
+tui:
+	$(MAKE) -C tui
+
+bench/compare: bench/compare.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -o $@ $<
+
+bench/delay_proxy: bench/delay_proxy.c protocol.h common/io.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -o $@ $<
+
+bench/delay_summary: bench/delay_summary.c tui/theme.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -std=c11 -o $@ $< -lncursesw
+
+benchmark: bench/compare bench/delay_proxy
+
 clean:
+	$(MAKE) -C tui clean
 	rm -f libremotecuda.so rcuda-server rcuda-top vecadd
+	rm -f bench/compare bench/delay_proxy bench/delay_summary
 	rm -rf .test-bin
 
-.PHONY: all client server example top test mock-server test-network clean
+.PHONY: all client server example top tui benchmark test mock-server test-network clean

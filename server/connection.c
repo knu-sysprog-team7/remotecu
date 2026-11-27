@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <sys/time.h>
 #include "../common/io.h"
+#include "local_monitor.h"
 #include "connection.h"
 #include "dispatch.h"
 
@@ -31,6 +32,7 @@ void rc_connection_serve(int fd, uint64_t id, rc_scheduler *scheduler)
     rc_session *s = calloc(1, sizeof *s);
     if (!s) { rc_reply(fd, RC_OUT_OF_MEMORY, NULL, 0); return; }
     rc_session_init(s, fd, id, scheduler);
+    rc_local_monitor_register(id, fd);
     int status = rc_session_open(s);
     if (status) {
         rc_reply(fd, status, NULL, 0);
@@ -38,6 +40,7 @@ void rc_connection_serve(int fd, uint64_t id, rc_scheduler *scheduler)
         for (;;) {
             rc_req_hdr h;
             if (rc_recv_all(fd, &h, sizeof h)) break;
+            rc_local_monitor_request(id, h.op);
             if (rc_validate_header(&h)) {
                 /* Reject before allocation. Close: the invalid frame is not drained. */
                 rc_reply(fd, RC_INVALID_VALUE, NULL, 0);
@@ -52,6 +55,7 @@ void rc_connection_serve(int fd, uint64_t id, rc_scheduler *scheduler)
         }
     }
     rc_session_cleanup(s);
+    rc_local_monitor_unregister(id);
     free(s);
 }
 

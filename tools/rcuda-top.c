@@ -24,9 +24,11 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
-#include <curses.h>
+#include "../tui/theme.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
+#include <math.h>
 #include <netdb.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -42,6 +44,8 @@
 
 #include "../common/io.h"
 #include "../common/monitor.h"
+#include "../common/monitor_format.h"
+#include "../common/process_identity.h"
 #include "../protocol.h"
 
 #define MAX_APPS    32
@@ -57,6 +61,8 @@ typedef struct { uint64_t count, ns, bytes, errors; } op_stat;
 typedef struct {
     uint32_t pid;
     int exited;          /* BYE 기록을 받았거나 kill(pid, 0)이 ESRCH */
+    int connected;
+    char endpoint[88];
     char comm[16];       /* /proc/<pid>/comm */
     op_stat ops[NOPS];
 } app_t;
@@ -77,6 +83,7 @@ static unsigned long long ev_lost;    /* 서버 화면: 서버 버퍼가 넘쳐 
 static int sel = -1;                  /* -1: 모든 앱, 그 외: apps[] 번호 */
 static int paused;
 static int tick_ms = 500;
+static int bench_view, history_view, history_scroll;
 
 /* ---- 시그널 플래그 (핸들러 ↔ 메인 루프) ---- */
 
@@ -182,6 +189,11 @@ static void add_record(const rc_monitor_rec* r) {
         s->bytes += r->bytes;
         if (r->status) s->errors++;
     }
+    if (r->op == OP_HELLO && !r->status) {
+        a->connected = 1;
+        a->exited = 0;
+        snprintf(a->endpoint, sizeof a->endpoint, "%s", r->name);
+    }
     if (r->op == OP_BYE) a->exited = 1;
     if (r->op == OP_REGISTER_FUNC && nknames < MAX_NAMES) {
         kname_t* k = &knames[nknames++];
@@ -247,43 +259,174 @@ static void put(int y, int x, int attr, const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    if (y < 0 || y >= LINES || x >= COLS) return;
-    attron(attr);
-    mvaddnstr(y, x, buf, COLS - x);
-    attroff(attr);
+    if (y < 0 || y >= LINES || x < 0 || x >= COLS - 1) return;
+    attrset((int)theme_text((chtype)attr));
+    mvaddnstr(y, x, buf, COLS - x - 1);
+    attrset(A_NORMAL);
+}
+
+static int row_style(int row, enum theme_pair pair)
+{
+    chtype style = theme_style(pair);
+    if (row >= 0 && row < LINES && COLS > 0)
+        mvhline(row, 0, ' ' | style, COLS);
+    return (int)style;
+}
+
+static void title(const char *mode)
+{
+    int bar = row_style(0, THEME_BAR);
+    put(0, 1, A_BOLD | theme_style(THEME_SELECTED), " RemoteCUDA ");
+    put(0, 15, A_BOLD | bar, "%s", mode);
+}
+
+typedef struct {
+    double local, remote, overhead;
+    int times, percent;
+} bench_times;
+
+static void bench_metric(int row, const char *name, bench_times value, int passed)
+{
+    if (!passed || value.times != 3) {
+        put(row, 2, 0, "%s: N/A", name);
+        return;
+    }
+    put(row, 2, 0, "%s: local %.3f ms | remote %.3f ms", name, value.local, value.remote);
+    if (value.percent) put(row + 1, 4, A_BOLD, "Overhead: %+.2f%%", value.overhead);
+    else put(row + 1, 4, 0, "Overhead: N/A");
+}
+
+static void draw_benchmark(void)
+{
+    const char *path = getenv("RCUDA_BENCH_RESULT");
+    if (!path || !*path) path = "bench/last-result.status";
+    FILE *file = fopen(path, "r");
+    char result[16] = "", line[256], key[32];
+    int header = 0, end = 0, runs = 0, pairs = 0;
+    bench_times total = {0}, launch = {0};
+    if (file) {
+        while (fgets(line, sizeof line, file)) {
+            double v;
+            if (strcmp(line, "RCBENCH1\n") == 0) header = 1;
+            else if (strcmp(line, "END\n") == 0) end = 1;
+            else if (sscanf(line, "APP_RESULT %15s", result) == 1) {}
+            else if (sscanf(line, "RUNS %d", &runs) == 1) {}
+            else if (sscanf(line, "PAIRS_PASSED %d", &pairs) == 1) {}
+            else if (sscanf(line, "%31s %lf", key, &v) == 2 && isfinite(v)) {
+                int kernel = strncmp(key, "KERNEL_", 7) == 0;
+                bench_times *target = kernel ? &launch : &total;
+                const char *field = key + (kernel ? 7 : 0);
+                if (strcmp(field, "LOCAL_MS") == 0) { target->local = v; target->times |= 1; }
+                if (strcmp(field, "REMOTE_MS") == 0) { target->remote = v; target->times |= 2; }
+                if (strcmp(field, "OVERHEAD_PCT") == 0) { target->overhead = v; target->percent = 1; }
+            }
+        }
+        if (ferror(file)) end = 0;
+        fclose(file);
+    }
+    theme_erase();
+    title("CLIENT / BENCHMARK");
+    put(1, 2, A_DIM, "%s", path);
+    int passed = strcmp(result, "PASS") == 0;
+    int available = header && end && (passed || strcmp(result, "FAIL") == 0);
+    put(3, 1, A_BOLD | row_style(3, THEME_HEADER), "VALIDATION");
+    put(4, 2, A_BOLD | theme_style(available ? THEME_ACCENT : THEME_BASE),
+        "Application validation: %s", available ? result : "N/A");
+    if (available && runs > 0) put(5, 2, 0, "Passed local/remote pairs: %d/%d", pairs, runs);
+    put(6, 1, A_BOLD | row_style(6, THEME_HEADER), "TIMING (MEDIAN)");
+    bench_metric(7, "Total time", total, available && passed);
+    bench_metric(10, "Launch + sync", launch, available && passed);
+    if (!available || !passed) put(12, 2, 0, "Overhead: N/A");
+    put(LINES - 1, 1, row_style(LINES - 1, THEME_BAR), "[b] Live  [q] Quit");
+    refresh();
+}
+
+/* Optional status file exposes calls before their completion datagram arrives. */
+static void draw_activity(const app_t *app)
+{
+    char default_path[96], line[512], connection[24] = "";
+    const char *path = getenv("RCUDA_CLIENT_STATUS");
+    if (!path || !*path) {
+        if (!app) return;
+        snprintf(default_path, sizeof default_path, "/tmp/rcuda-client-%lu-%u.status",
+                 (unsigned long)getuid(), app->pid);
+        path = default_path;
+    }
+
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    int header = fgets(line, sizeof line, fp) && strcmp(line, "RCMCLIENT1\n") == 0;
+    int in_flight = 0, ended = 0;
+    long pid = 0;
+    unsigned op = 0;
+    unsigned long long sent = 0, received = 0, start = 0, actual_start = 0;
+    double last_ms = 0;
+    while (header && fgets(line, sizeof line, fp)) {
+        if (sscanf(line, "PID %ld", &pid) == 1 ||
+            sscanf(line, "PID_START %llu", &start) == 1 ||
+            sscanf(line, "OP %u", &op) == 1 ||
+            sscanf(line, "INFLIGHT %d", &in_flight) == 1 ||
+            sscanf(line, "SENT %llu", &sent) == 1 ||
+            sscanf(line, "RECEIVED %llu", &received) == 1 ||
+            sscanf(line, "CONNECTION %23s", connection) == 1 ||
+            sscanf(line, "ELAPSED_MS %lf", &last_ms) == 1)
+            continue;
+        if (strcmp(line, "END\n") == 0) { ended = 1; break; }
+    }
+    fclose(fp);
+    if (!ended || pid <= 0 || (app && (unsigned long)pid != app->pid)) return;
+    int alive = rc_process_identity(pid, &actual_start);
+    if ((alive == 1 && start && actual_start != start) ||
+        (app && app->exited && strcmp(connection, "CLOSED") != 0)) return;
+    char tx[24], rx[24];
+    fmt_bytes(tx, sizeof tx, sent);
+    fmt_bytes(rx, sizeof rx, received);
+    if (in_flight && alive == 1)
+        put(3, 1, A_BOLD | theme_style(THEME_ACCENT), "PID %ld %s | RUNNING %s | TX %s / RX %s",
+            pid, connection, op_label(op), tx, rx);
+    else
+        put(3, 1, A_DIM, "PID %ld %s | Last %s %.3f ms | TX %s / RX %s",
+            pid, alive == 0 && strcmp(connection, "CLOSED") != 0 ? "ENDED" : connection,
+            op ? op_label(op) : "-", last_ms, tx, rx);
 }
 
 static void draw(const char* path) {
+    if (bench_view) { draw_benchmark(); return; }
     char b1[32], b2[32], b3[32];
-    erase();
+    theme_erase();
 
     /* 0행: 제목 줄. 경로가 길면 끝부분만 보여 준다 */
     size_t plen = strlen(path);
     const char* shown = plen > 40 ? path + plen - 37 : path;
-    mvhline(0, 0, ' ' | A_REVERSE, COLS);
-    put(0, 1, A_REVERSE, "RemoteCU client monitor   socket %s%s   refresh %d ms%s", plen > 40 ? "..." : "",
-        shown, tick_ms, paused ? "   [PAUSED]" : "");
+    title("CLIENT / LIVE");
 
     /* 1행: 앱 목록 (선택된 항목 강조) */
     int x = 1;
     put(1, x, 0, "apps: ");
     x += 6;
-    put(1, x, sel < 0 ? A_REVERSE : 0, "[all]");
+    put(1, x, sel < 0 ? A_BOLD | theme_style(THEME_SELECTED) : 0, "[all]");
     x += 5;
     for (int i = 0; i < napps && x < COLS; i++) {
         char item[64];
-        int n = snprintf(item, sizeof item, "%u %s (%s)", apps[i].pid, apps[i].comm,
-                         apps[i].exited ? "exited" : "running");
-        put(1, x + 2, sel == i ? A_REVERSE : 0, "%s", item);
+        int n = snprintf(item, sizeof item, "%u %.15s (%s)", apps[i].pid, apps[i].comm,
+                         apps[i].exited ? "CLOSED / SAVED" : apps[i].connected ? "CONNECTED" : "ACTIVE");
+        put(1, x + 2, sel == i ? A_BOLD | theme_style(THEME_SELECTED) : 0, "%s", item);
         x += 2 + n;
     }
     if (!napps) put(1, x, A_DIM, "  waiting for apps run with %s=<socket path>", RC_MONITOR_ENV);
+    const app_t *current = sel >= 0 ? &apps[sel] : napps == 1 ? &apps[0] : NULL;
+    put(2, 1, A_DIM, "Server %s | socket %s%s | refresh %d ms%s",
+        current && *current->endpoint ? current->endpoint : "-", plen > 40 ? "..." : "",
+        shown, tick_ms, paused ? " [PAUSED]" : "");
 
-    /* 3행부터: 호출 종류별 누적 */
+    draw_activity(current);
+
+    /* 4행부터: 호출 종류별 누적 */
     op_stat st[NOPS], total = {0, 0, 0, 0};
     sum_selected(st);
-    int y = 3;
-    put(y++, 1, A_BOLD, "%-24s %7s %12s %12s %11s %6s", "CALL", "COUNT", "TOTAL TIME", "AVG TIME", "BYTES",
+    int y = 4;
+    int heading = A_BOLD | row_style(y, THEME_HEADER);
+    put(y++, 1, heading, "%-24s %7s %12s %12s %11s %6s", "CALL", "COUNT", "TOTAL TIME", "AVG TIME", "BYTES",
         "ERRORS");
     for (int op = 0; op < NOPS && y < LINES - 4; op++) {
         if (!st[op].count) continue;
@@ -299,12 +442,23 @@ static void draw(const char* path) {
     }
     fmt_time(b1, sizeof b1, total.ns);
     fmt_bytes(b3, sizeof b3, total.bytes);
-    put(y++, 1, A_DIM, "%-24s %7llu %12s %12s %11s %6llu", "total", (unsigned long long)total.count, b1, "", b3,
+    int total_style = A_BOLD | row_style(y, THEME_BAR);
+    put(y++, 1, total_style, "%-24s %7llu %12s %12s %11s %6llu", "TOTAL", (unsigned long long)total.count, b1, "", b3,
         (unsigned long long)total.errors);
 
     /* 최근 호출: 새것부터 */
     y++;
-    put(y++, 1, A_BOLD, "%-12s %7s  %-22s %-32s %10s %10s", "RECENT", "PID", "CALL", "DETAIL", "BYTES", "TIME");
+    int call_width = COLS < 100 ? 18 : 22;
+    int detail_width = COLS - (47 + call_width);
+    if (detail_width > 32) detail_width = 32;
+    int show_detail = detail_width >= 8;
+    heading = A_BOLD | row_style(y, THEME_HEADER);
+    if (show_detail)
+        put(y++, 1, heading, "%-12s %7s  %-*s %-*s %10s %10s",
+            "RECENT", "PID", call_width, "CALL", detail_width, "DETAIL", "BYTES", "TIME");
+    else
+        put(y++, 1, heading, "%-12s %7s  %-*s %10s %10s",
+            "RECENT", "PID", call_width, "CALL", "BYTES", "TIME");
     unsigned long have = nrecent < RECENT ? nrecent : RECENT;
     for (unsigned long k = 0; k < have && y < LINES - 1; k++) {
         const rc_monitor_rec* r = &recent[(nrecent - 1 - k) % RECENT];
@@ -322,22 +476,27 @@ static void draw(const char* path) {
             const char* name = kernel_name(r->pid, r->func_id);
             if (name) short_name(kn, sizeof kn, name);
             else snprintf(kn, sizeof kn, "func %u", r->func_id);
-            snprintf(detail, sizeof detail, "%.40s %s", kn, r->name);
+            snprintf(detail, sizeof detail, "%.40s %.22s", kn, r->name);
         }
         if (r->status) snprintf(detail + strlen(detail), sizeof detail - strlen(detail), "%serror %d",
                                 detail[0] ? "  " : "", r->status);
         fmt_bytes(b1, sizeof b1, r->bytes);
         fmt_time(b2, sizeof b2, r->dur_ns);
-        put(y++, 1, r->status ? A_BOLD : 0, "%-12s %7u  %-22s %-32.32s %10s %10s", when, r->pid,
-            op_label(r->op), detail, b1, r->op == OP_BYE ? "-" : b2);
+        int style = r->status ? A_BOLD | theme_style(THEME_ACCENT) : 0;
+        const char *duration = r->op == OP_BYE ? "-" : b2;
+        if (show_detail)
+            put(y++, 1, style, "%-12s %7u  %-*.*s %-*.*s %10s %10s", when, r->pid,
+                call_width, call_width, op_label(r->op), detail_width, detail_width, detail, b1, duration);
+        else
+            put(y++, 1, style, "%-12s %7u  %-*.*s %10s %10s", when, r->pid,
+                call_width, call_width, op_label(r->op), b1, duration);
     }
 
     /* 마지막 행: 키 안내와 상태 */
     char extra[64] = "";
     if (usr1_pid) snprintf(extra, sizeof extra, "   SIGUSR1 from pid %d", (int)usr1_pid);
     if (ndropped) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), "   dropped %lu", ndropped);
-    mvhline(LINES - 1, 0, ' ' | A_REVERSE, COLS);
-    put(LINES - 1, 1, A_REVERSE, "[space] pause  [s] slower  [f] faster  [a] app  [c] clear  [q] quit%s", extra);
+    put(LINES - 1, 1, row_style(LINES - 1, THEME_BAR), "[b] bench  [a] app  [space] pause  [s/f] speed  [c] clear  [q] quit%s", extra);
     refresh();   /* 가상 화면을 실제 화면에 한 번에 반영 */
 }
 
@@ -347,6 +506,10 @@ static int handle_keys(int client_mode) {
     while ((c = getch()) != ERR) {
         switch (c) {
         case ' ': paused = !paused; redraw = 1; break;
+        case 'b': if (client_mode) { bench_view = !bench_view; redraw = 1; } break;
+        case 'h': if (!client_mode) { history_view = !history_view; redraw = 1; } break;
+        case KEY_UP: if (history_view && history_scroll > 0) { --history_scroll; redraw = 1; } break;
+        case KEY_DOWN: if (history_view && history_scroll < 100) { ++history_scroll; redraw = 1; } break;
         case 's': if (tick_ms * 2 <= MAX_TICK_MS) { tick_ms *= 2; set_ticker(tick_ms); } redraw = 1; break;
         case 'f': if (tick_ms / 2 >= MIN_TICK_MS) { tick_ms /= 2; set_ticker(tick_ms); } redraw = 1; break;
         case 'a': case '\t': if (client_mode) { sel = sel + 1 < napps ? sel + 1 : -1; redraw = 1; } break;
@@ -443,12 +606,14 @@ static void start_events(sigset_t* old) {
 
     sigprocmask(SIG_BLOCK, &mask, old);      /* 준비가 끝날 때까지 시그널을 미룬다 */
 
+    setlocale(LC_CTYPE, "");
     initscr();
     cbreak();
     noecho();
     curs_set(0);
     keypad(stdscr, TRUE);
     nodelay(stdscr, TRUE);
+    theme_init();
 }
 
 static int run_client(const char* path) {
@@ -511,6 +676,8 @@ typedef struct {
 static sess_view sess[MAX_SESS];
 static int nsess;
 static rc_stats_hdr srv_hdr;
+static rc_monitor_detail srv_detail;
+static int detail_available, detail_unsupported;
 static uint64_t last_fetch_ns;      /* 마지막으로 받은 시각. 0이면 아직 없음 */
 static time_t last_fetch_wall;      /* 같은 시각의 벽시계 값 (화면 표시용) */
 static char srv_error[128];         /* 비어 있으면 연결 정상 */
@@ -599,6 +766,25 @@ static int fetch_events(int fd) {
     return 0;
 }
 
+static int fetch_detail(int fd)
+{
+    if (detail_unsupported) return 0;
+    rc_req_hdr req = {OP_MONITOR_DETAIL, 0, 0};
+    rc_resp_hdr resp;
+    detail_available = 0;
+    if (rc_send_all(fd, &req, sizeof req) || rc_recv_all(fd, &resp, sizeof resp)) return -1;
+    if (resp.status == 1 && !resp.len) {
+        detail_unsupported = 1;
+        return -1;  /* Older server closes an unknown request. Reconnect on the next tick. */
+    }
+    if (resp.status || resp.len != sizeof srv_detail ||
+        rc_recv_all(fd, &srv_detail, sizeof srv_detail) ||
+        srv_detail.nsessions > RC_MONITOR_DETAIL_MAX ||
+        srv_detail.nqueued > RC_MONITOR_DETAIL_MAX) return -1;
+    detail_available = 1;
+    return 0;
+}
+
 /* OP_STATS 요청 하나. 실패하면 연결을 닫고 다음 틱에 다시 연결한다. */
 static void fetch_stats(int* fd, const char* host, const char* port) {
     if (*fd < 0) {
@@ -633,10 +819,20 @@ static void fetch_stats(int* fd, const char* host, const char* port) {
     last_fetch_wall = time(NULL);
     srv_error[0] = '\0';
     if (fetch_events(*fd)) goto fail;
+    if (fetch_detail(*fd)) goto fail;
     return;
 fail:
+    detail_available = 0;
     close(*fd);
     *fd = -1;
+}
+
+static void format_kst(char *out, size_t size, time_t utc, const char *format)
+{
+    struct tm kst;
+    time_t shifted = utc + 9 * 3600;
+    if (!gmtime_r(&shifted, &kst) || !strftime(out, size, format, &kst))
+        snprintf(out, size, "-");
 }
 
 static const char* state_label(uint32_t st) {
@@ -663,11 +859,8 @@ static const char* status_label(int st) {
 /* 이벤트 하나를 한 줄로. 좁은 화면에서는 closed 줄의 대기 시간을 뺀다. */
 static void format_event(char* out, size_t cap, const rc_event* e, int wide) {
     time_t sec = (time_t)(e->time_ns / 1000000000ULL);
-    struct tm tm;
-    localtime_r(&sec, &tm);
-    char when[16], b1[32], b2[32], b3[32];
-    snprintf(when, sizeof when, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec,
-             (int)(e->time_ns / 1000000ULL % 1000));
+    char when[24], b1[32], b2[32], b3[32];
+    format_kst(when, sizeof when, sec, "%Y-%m-%d %H:%M:%S");
     int n = snprintf(out, cap, "%s  sid %-3llu pid %-7u ", when, (unsigned long long)e->session, e->pid);
     if (n < 0 || (size_t)n >= cap) return;
     switch (e->kind) {
@@ -697,15 +890,76 @@ static void format_event(char* out, size_t cap, const rc_event* e, int wide) {
     }
 }
 
+static void draw_history(void)
+{
+    const char *path = getenv("RCUDA_SERVER_LOG");
+    if (!path || !*path) path = RC_DEFAULT_SERVER_LOG;
+    theme_erase();
+    title("SERVER / HISTORY  [KST]");
+    FILE *file = fopen(path, "r");
+    int row = 4;
+    put(3, 1, A_BOLD | row_style(3, THEME_HEADER), "EVENT LOG (KST)");
+    if (file) {
+        put(1, 1, A_DIM, "%s", path);
+        char data[65536];
+        size_t length = 0;
+        long end = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+        long start = end > (long)sizeof data ? end - (long)sizeof data : 0;
+        if (end >= 0 && fseek(file, start, SEEK_SET) == 0)
+            length = fread(data, 1, (size_t)(end - start), file);
+        fclose(file);
+        size_t first = 0;
+        if (start) {
+            while (first < length && data[first] != '\n') ++first;
+            if (first < length) ++first;
+        }
+        while (length > first && data[length - 1] != '\n') --length;
+        const char *history_lines[128];
+        int count = 0;
+        while (length > first && count < 128) {
+            size_t end_line = --length;
+            while (length > first && data[length - 1] != '\n') --length;
+            data[end_line] = '\0';
+            if (end_line > length) history_lines[count++] = data + length;
+        }
+        int visible = LINES > 5 ? LINES - 5 : 1;
+        if (history_scroll > count - visible)
+            history_scroll = count > visible ? count - visible : 0;
+        for (int i = history_scroll; i < count && row < LINES - 1; ++i) {
+            struct tm utc = {0};
+            char when[24];
+            if (strlen(history_lines[i]) >= 25 && strptime(history_lines[i], "%Y-%m-%dT%H:%M:%S", &utc)) {
+                format_kst(when, sizeof when, timegm(&utc), "%Y-%m-%d %H:%M:%S");
+                put(row++, 1, 0, "%s%s", when, history_lines[i] + 24);
+            } else put(row++, 1, 0, "%s", history_lines[i]);
+        }
+    } else {
+        put(1, 1, A_DIM, "Server event buffer | local history file unavailable: %s", path);
+        unsigned long count = srv_nlog < LOG_KEEP ? srv_nlog : LOG_KEEP;
+        int visible = LINES > 5 ? LINES - 5 : 1;
+        int limit = count > (unsigned long)visible ? (int)count - visible : 0;
+        if (history_scroll > limit) history_scroll = limit;
+        for (unsigned long i = (unsigned long)history_scroll; i < count && row < LINES - 1; ++i) {
+            char line[200];
+            format_event(line, sizeof line, &logbuf[(srv_nlog - 1 - i) % LOG_KEEP], COLS >= 106);
+            put(row++, 1, 0, "%s", line);
+        }
+    }
+    if (row == 4) put(row, 1, A_DIM, "No events yet.");
+    put(LINES - 1, 1, row_style(LINES - 1, THEME_BAR), "[h] Live  [Up/Down] Browse  [q] Quit");
+    refresh();
+}
+
 /* 화면 배치 (위에서부터):
  *   0 제목, 1 요약, 3 표 머리, 4.. 세션 행, 빈 줄, EVENTS 머리, 로그 행 ..., LINES-2 범례, LINES-1 키 안내
  * 세션 행과 로그 행은 남은 높이를 나눠 쓴다. 폭이 106칸보다 좁으면 메모리 막대를 빼고 열을 줄인다. */
 static void draw_server(const char* target) {
+    if (history_view) { draw_history(); return; }
     char b1[32], b2[32], when[32] = "-";
-    int wide = COLS >= 106;
-    erase();
-    mvhline(0, 0, ' ' | A_REVERSE, COLS);
-    put(0, 1, A_REVERSE, "RemoteCU server monitor   %s   refresh %d ms%s", target, tick_ms,
+    int wide = COLS >= 110;
+    theme_erase();
+    title("SERVER / LIVE");
+    put(2, 1, A_DIM, "%s  refresh %d ms%s", target, tick_ms,
         paused ? "   [PAUSED]" : "");
 
     uint64_t used = 0;
@@ -713,31 +967,38 @@ static void draw_server(const char* target) {
     for (int i = 0; i < nsess; i++)
         if (sess[i].st.state != RC_STATE_CLOSED) { used += sess[i].st.used; live++; }
     if (last_fetch_ns) {
-        struct tm tm;
-        localtime_r(&last_fetch_wall, &tm);
-        strftime(when, sizeof when, "%H:%M:%S", &tm);
+        format_kst(when, sizeof when, last_fetch_wall, "%H:%M:%S");
     }
     if (used) fmt_bytes(b1, sizeof b1, used);
     else snprintf(b1, sizeof b1, "0 MB");
-    if (srv_error[0]) put(1, 1, A_BOLD, "%s   (retrying every refresh)", srv_error);
+    if (srv_error[0]) put(1, 1, A_BOLD | theme_style(THEME_ACCENT), "%s   (retrying every refresh)", srv_error);
     else if (wide) put(1, 1, 0, "sessions %d/%u   waiting in FIFO %u   GPU memory in use %s   updated %s", live,
                        srv_hdr.max_clients, srv_hdr.queue_len, b1, when);
     else put(1, 1, 0, "sessions %d/%u  FIFO %u  GPU mem %s  at %s", live, srv_hdr.max_clients, srv_hdr.queue_len,
              b1, when);
 
     /* 높이 나누기: 로그 칸에 남은 높이의 1/3 이상(최소 3줄)을 남긴다 */
-    int body_top = 4, body_bottom = LINES - 3;          /* 세션 행부터 로그 마지막 행까지 */
+    int body_top = 5, body_bottom = LINES - 3;          /* 세션 행부터 로그 마지막 행까지 */
     int room = body_bottom - body_top + 1 - 2;          /* 빈 줄 + EVENTS 머리 제외 */
     int min_log = room / 3 > 3 ? room / 3 : 3;
     int sess_rows = nsess ? nsess : 1;
     if (sess_rows > room - min_log) sess_rows = room - min_log > 1 ? room - min_log : 1;
 
-    int y = 3;
+    if (detail_available && !srv_error[0]) {
+        char order[384] = "";
+        size_t used = 0;
+        for (uint32_t i = 0; i < srv_detail.nqueued; ++i)
+            used += (size_t)snprintf(order + used, sizeof order - used, "%s#%llu",
+                       i ? " > " : "", (unsigned long long)srv_detail.queue[i]);
+        put(3, 1, used ? theme_style(THEME_ACCENT) : A_DIM, "FIFO order: %s", used ? order : "(empty)");
+    }
+    int y = 4;
+    int heading = A_BOLD | row_style(y, THEME_HEADER);
     if (wide)
-        put(y++, 1, A_BOLD, "%4s %8s  %-6s  %-30s %6s %9s %6s %10s %10s", "SID", "PID", "STATE", "GPU MEMORY",
+        put(y++, 1, heading, "%4s %8s  %-6s %6s %-30s %6s %9s %6s %10s %10s", "SID", "PID", "STATE", "REQ", "GPU MEMORY",
             "ALLOCS", "JOBS", "GPU %", "AVG WAIT", "AVG RUN");
     else
-        put(y++, 1, A_BOLD, "%4s %7s %-6s %12s %6s %7s %5s %9s %9s", "SID", "PID", "STATE", "GPU MEMORY", "ALLOCS",
+        put(y++, 1, heading, "%4s %7s %-6s %5s %12s %6s %6s %5s %9s %9s", "SID", "PID", "STATE", "REQ", "GPU MEMORY", "ALLOCS",
             "JOBS", "GPU%", "AVG WAIT", "AVG RUN");
     for (int i = 0; i < nsess && i < sess_rows; i++) {
         if (i == sess_rows - 1 && nsess > sess_rows) {
@@ -745,6 +1006,12 @@ static void draw_server(const char* target) {
             break;
         }
         const rc_session_stat* s = &sess[i].st;
+        char requests[24] = "-";
+        if (detail_available)
+            for (uint32_t j = 0; j < srv_detail.nsessions; ++j)
+                if (srv_detail.sessions[j].id == s->id)
+                    snprintf(requests, sizeof requests, "%llu",
+                             (unsigned long long)srv_detail.sessions[j].requests);
         double frac = s->quota ? (double)s->used / (double)s->quota : 0;
         char mem[48], pct[16];
         if (wide) {
@@ -761,15 +1028,16 @@ static void draw_server(const char* target) {
         else snprintf(pct, sizeof pct, "%.0f", sess[i].gpu_pct > 100 ? 100 : sess[i].gpu_pct);
         fmt_time(b1, sizeof b1, s->jobs ? s->wait_ns / s->jobs : 0);
         fmt_time(b2, sizeof b2, s->jobs ? s->run_ns / s->jobs : 0);
-        int attr = s->state == RC_STATE_RUN ? A_BOLD | A_REVERSE
-                 : s->state == RC_STATE_CLOSED || s->state == RC_STATE_IDLE ? A_DIM : 0;
+        int attr = s->state == RC_STATE_RUN ? A_BOLD | theme_style(THEME_ACCENT)
+                 : s->state == RC_STATE_CLOSED ? A_DIM : 0;
+        if (!attr && i % 2) attr = row_style(y, THEME_STRIPE);
         if (wide)
-            put(y++, 1, attr, "%4llu %8u  %-6s  %-30s %6llu %9llu %6s %10s %10s", (unsigned long long)s->id,
-                s->pid, state_label(s->state), mem, (unsigned long long)s->nallocs, (unsigned long long)s->jobs,
+            put(y++, 1, attr, "%4llu %8u  %-6s %6s %-30s %6llu %9llu %6s %10s %10s", (unsigned long long)s->id,
+                s->pid, state_label(s->state), requests, mem, (unsigned long long)s->nallocs, (unsigned long long)s->jobs,
                 pct, b1, b2);
         else
-            put(y++, 1, attr, "%4llu %7u %-6s %12s %6llu %7llu %5s %9s %9s", (unsigned long long)s->id, s->pid,
-                state_label(s->state), mem, (unsigned long long)s->nallocs, (unsigned long long)s->jobs, pct, b1,
+            put(y++, 1, attr, "%4llu %7u %-6s %5s %12s %6llu %6llu %5s %9s %9s", (unsigned long long)s->id, s->pid,
+                state_label(s->state), requests, mem, (unsigned long long)s->nallocs, (unsigned long long)s->jobs, pct, b1,
                 b2);
     }
     if (!nsess) put(y++, 1, A_DIM, "%s", srv_error[0] ? "" : "no sessions - run an app with LD_PRELOAD=./libremotecuda.so");
@@ -778,7 +1046,7 @@ static void draw_server(const char* target) {
     int log_head = body_top + sess_rows + 1;
     char lost[80] = "";
     if (ev_lost) snprintf(lost, sizeof lost, "   (%llu not received: server log overflowed)", ev_lost);
-    put(log_head, 1, A_BOLD, "EVENTS%s", lost);
+    put(log_head, 1, A_BOLD | row_style(log_head, THEME_HEADER), "EVENTS (KST)%s", lost);
     int rows = body_bottom - log_head;
     unsigned long have = srv_nlog < LOG_KEEP ? srv_nlog : LOG_KEEP;
     unsigned long show = have < (unsigned long)(rows > 0 ? rows : 0) ? have : (unsigned long)(rows > 0 ? rows : 0);
@@ -786,7 +1054,7 @@ static void draw_server(const char* target) {
         const rc_event* e = &logbuf[(srv_nlog - show + k) % LOG_KEEP];
         char line[200];
         format_event(line, sizeof line, e, wide);
-        put(log_head + 1 + (int)k, 1, e->kind == RC_EVENT_ERROR ? A_BOLD : 0, "%s", line);
+        put(log_head + 1 + (int)k, 1, e->kind == RC_EVENT_ERROR ? A_BOLD | theme_style(THEME_ACCENT) : 0, "%s", line);
     }
     if (!have) put(log_head + 1, 1, A_DIM, "no events yet");
 
@@ -798,8 +1066,7 @@ static void draw_server(const char* target) {
 
     char extra[64] = "";
     if (usr1_pid) snprintf(extra, sizeof extra, "   SIGUSR1 from pid %d", (int)usr1_pid);
-    mvhline(LINES - 1, 0, ' ' | A_REVERSE, COLS);
-    put(LINES - 1, 1, A_REVERSE, "[space] pause  [s] slower  [f] faster  [c] clear log  [q] quit%s", extra);
+    put(LINES - 1, 1, row_style(LINES - 1, THEME_BAR), "[h] history  [space] pause  [s/f] speed  [c] clear  [q] quit%s", extra);
     refresh();
 }
 

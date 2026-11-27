@@ -37,7 +37,7 @@ __global__ void kernel_vec_add(float* C, const float* A, const float* B, const i
 }
 
 int main(int argc, const char* argv[]) {
-    srand(time(NULL));
+    srand(12345);  // identical inputs for local and remote benchmarks
     N = parseNum(argc, argv, N);
     if (N < 0) {
         printf("usage: %s [원소 수]   예) 1000, 512k, 4M, 1G (2G 미만)\n", argv[0]);

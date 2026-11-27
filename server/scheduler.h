@@ -9,6 +9,7 @@ typedef struct rc_job {
     struct rc_job *next;
     enum rc_job_state state;
     uint64_t queued_ns, started_ns, finished_ns;
+    uint64_t owner_id;
 } rc_job;
 typedef struct {
     pthread_mutex_t mutex;
@@ -20,6 +21,7 @@ typedef struct {
 int rc_scheduler_init(rc_scheduler *s);
 /* Stack-owned job stays alive until leave. Cleanup jobs remain allowed during shutdown. */
 int rc_scheduler_enter(rc_scheduler *s, rc_job *job, int cleanup);
+int rc_scheduler_enter_for(rc_scheduler *s, rc_job *job, int cleanup, uint64_t owner_id);
 void rc_scheduler_leave(rc_scheduler *s, rc_job *job);
 void rc_scheduler_stop(rc_scheduler *s);
 void rc_scheduler_destroy(rc_scheduler *s);

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include "session.h"
+#include "local_monitor.h"
 
 /* All sessions that are open, for the monitor port. Session threads change the
  * monitor fields below only while holding this mutex, so a snapshot never sees
@@ -79,8 +80,11 @@ static void set_state(rc_session *s, uint32_t state)
 int rc_session_job_begin(rc_session *s, rc_job *job, int cleanup)
 {
     set_state(s, RC_STATE_WAIT);
-    int result = rc_scheduler_enter(s->scheduler, job, cleanup);
-    set_state(s, result ? RC_STATE_IDLE : RC_STATE_RUN);
+    int result = rc_scheduler_enter_for(s->scheduler, job, cleanup, s->id);
+    pthread_mutex_lock(&list_mutex);
+    s->state = result ? RC_STATE_IDLE : RC_STATE_RUN;
+    s->active_since_ns = result ? 0 : job->started_ns;
+    pthread_mutex_unlock(&list_mutex);
     return result;
 }
 
@@ -96,14 +100,19 @@ int rc_session_open(rc_session *s)
     if (rc_session_job_begin(s, &job, 0)) return RC_INITIALIZATION_ERROR;
     int status = rc_gpu_open(&s->gpu);
     rc_session_job_done(s, &job);
+    rc_local_monitor_job(s->id, "CONTEXT_OPEN", status,
+                         job.started_ns - job.queued_ns, job.finished_ns - job.started_ns);
     return status;
 }
 
 void rc_session_job_done(rc_session *s, rc_job *job)
 {
-    set_state(s, RC_STATE_IDLE);   /* before leave: never two RUN sessions on screen */
-    rc_scheduler_leave(s->scheduler, job);
     pthread_mutex_lock(&list_mutex);
+    /* Publish the finished time before a snapshot can observe the state change.
+     * Scheduler code never acquires list_mutex while holding its mutex. */
+    rc_scheduler_leave(s->scheduler, job);
+    s->state = RC_STATE_IDLE;
+    s->active_since_ns = 0;
     ++s->jobs;
     s->wait_ns += job->started_ns - job->queued_ns;
     s->run_ns += job->finished_ns - job->started_ns;
@@ -113,6 +122,7 @@ void rc_session_job_done(rc_session *s, rc_job *job)
     if (s->used > s->peak_used) s->peak_used = s->used;
     if (s->nallocs > s->peak_allocs) s->peak_allocs = s->nallocs;
     pthread_mutex_unlock(&list_mutex);
+    rc_local_monitor_update(s->id, &s->resources, s->jobs, s->wait_ns, s->run_ns);
 }
 
 void rc_session_set_pid(rc_session *s, uint32_t pid)
@@ -123,22 +133,39 @@ void rc_session_set_pid(rc_session *s, uint32_t pid)
     pthread_mutex_unlock(&list_mutex);
 }
 
-uint32_t rc_session_snapshot(rc_session_stat *out, uint32_t max, uint32_t *queue_len)
+uint32_t rc_session_sample(rc_session_stat *out, uint64_t *busy_ns, uint32_t max,
+                           uint32_t *queue_len, uint64_t *sample_ns)
 {
     uint32_t n = 0, queued = 0;
-    uint64_t now = now_ns();
     pthread_mutex_lock(&list_mutex);
+    uint64_t now = now_ns();
     for (rc_session *s = list_head; s; s = s->next) {
         if (s->state == RC_STATE_WAIT) ++queued;
-        if (n < max) fill_stat(&out[n++], s, s->state);
+        if (n >= max) continue;
+        fill_stat(&out[n], s, s->state);
+        if (busy_ns) {
+            busy_ns[n] = s->run_ns;
+            if (s->active_since_ns) busy_ns[n] += now - s->active_since_ns;
+        }
+        ++n;
     }
     for (unsigned k = 1; k <= RC_CLOSED_KEEP && n < max; ++k) {   /* newest first */
         unsigned i = (closed_next + RC_CLOSED_KEEP - k) % RC_CLOSED_KEEP;
-        if (closed[i].closed_ns && now - closed[i].closed_ns < RC_CLOSED_KEEP_NS) out[n++] = closed[i].stat;
+        if (closed[i].closed_ns && now - closed[i].closed_ns < RC_CLOSED_KEEP_NS) {
+            out[n] = closed[i].stat;
+            if (busy_ns) busy_ns[n] = out[n].run_ns;
+            ++n;
+        }
     }
     pthread_mutex_unlock(&list_mutex);
     if (queue_len) *queue_len = queued;
+    if (sample_ns) *sample_ns = now;
     return n;
+}
+
+uint32_t rc_session_snapshot(rc_session_stat *out, uint32_t max, uint32_t *queue_len)
+{
+    return rc_session_sample(out, NULL, max, queue_len, NULL);
 }
 
 void rc_session_error(rc_session *s, uint32_t op, int status, uint64_t size)

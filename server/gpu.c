@@ -76,9 +76,16 @@ int rc_gpu_open(rc_gpu *g)
     return RC_SUCCESS;
 }
 
+/* Wait for all work in this session's context, not only its stream.
+ * Kernels, memset and D2D run on the session stream (CU_STREAM_NON_BLOCKING), but
+ * H2D/D2H use blocking cuMemcpy on the context's NULL stream. A non-blocking stream
+ * does not wait for the NULL stream, and a pageable H2D copy may return before its
+ * DMA finishes. Waiting on the stream alone let the next kernel race that DMA
+ * (tests/client_threads.cu failed). The context belongs to one session only. */
 int rc_gpu_sync(rc_gpu *g)
 {
-    return DRIVER(cuStreamSynchronize((CUstream)g->stream));
+    (void)g;
+    return DRIVER(cuCtxSynchronize());
 }
 
 void rc_gpu_close(rc_gpu *g, rc_resources *resources)
@@ -110,8 +117,8 @@ int rc_gpu_malloc(uint64_t size, uint64_t *ptr)
 
 int rc_gpu_free(uint64_t ptr) { return DRIVER(cuMemFree((CUdeviceptr)ptr)); }
 
-/* Blocking host copies accept pageable request/response buffers. They run in this
- * session's context, where the previous job is already complete. */
+/* Blocking host copies accept pageable request/response buffers. They run on this
+ * session's context NULL stream; rc_gpu_sync() waits for them before the next job. */
 int rc_gpu_h2d(uint64_t dst, const void *src, size_t n)
 {
     return n ? DRIVER(cuMemcpyHtoD((CUdeviceptr)dst, src, n)) : RC_SUCCESS;

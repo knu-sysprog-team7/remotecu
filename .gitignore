@@ -3,11 +3,17 @@
 *.so
 *.a
 rcuda-server
+rcuda-top
 vecadd
 /tests/*
 !/tests/*.cu
+!/tests/*.h
+!/tests/*.hpp
 !/tests/*.sh
 !/tests/*.py
+!/tests/server/
+.test-bin/
+__pycache__/
 
 # 실험 결과 (대용량은 /srv/remotecu 에)
 bench/results/
@@ -16,3 +22,15 @@ bench/results/
 # 에디터 / OS
 .vscode/
 .DS_Store
+
+# D 파트 빌드 및 실행 결과
+/tui/client-tui
+/tui/server-tui
+/bench/compare
+/bench/delay_proxy
+/bench/delay_summary
+/bench/*.csv
+*.status
+*.sock
+gpu_workloads
+small_calls

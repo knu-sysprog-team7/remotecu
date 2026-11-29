@@ -10,7 +10,9 @@ SERVER_FLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -pthread
 SERVER_CORE = server/connection.c server/session.c server/dispatch.c server/resource.c server/scheduler.c server/local_monitor.c
 SERVER_HEADERS = $(wildcard server/*.h) protocol.h common/io.h common/monitor_format.h
 TEST_FLAGS = $(SERVER_FLAGS) -UNDEBUG
-MOCK_IO_FLAGS = -Dsend=rc_test_send -Drecv=rc_test_recv
+# -U_FORTIFY_SOURCE: Ubuntu gcc가 -O1 이상에서 켜는 fortify는 recv를 <bits/socket2.h>의 inline 함수로
+# 바꾼다. 그러면 -Drecv 매크로가 그 inline 함수의 이름만 바꾸고, 본문은 진짜 libc recv를 불러 모의 소켓을 건너뛴다.
+MOCK_IO_FLAGS = -U_FORTIFY_SOURCE -Dsend=rc_test_send -Drecv=rc_test_recv
 
 all: client server example top
 client: libremotecuda.so

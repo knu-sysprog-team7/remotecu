@@ -14,7 +14,7 @@
 | `gpu.c/.h` | Driver API 호출, 오류 변환, 실행 완료 확인 |
 | `resource.c/.h` | 할당 주소·크기·사용량, 모듈과 커널의 소유권 |
 | `scheduler.c/.h` | 명시적 FIFO 대기열, 실행 권한, 완료·취소 상태 |
-| `common/io.h` | 부분 송수신, EINTR, EOF, 전송 진행 없음 처리 |
+| `common/io.h` | 부분 송수신, EINTR, EOF 처리, 송수신 버퍼링, 1MB 청크 전송, 소켓 inode 확인 (README의 송수신 계층 표 참고) |
 
 기존 `server/server.c`는 삭제했다. 공용 송수신 함수는 `protocol.h`에서 `common/io.h`로 옮겼고, 클라이언트에는 해당 include만 추가했다. wire ABI는 바뀌지 않았다. 공용 함수를 직접 쓰는 새 코드는 `common/io.h`도 포함해야 한다.
 
@@ -24,7 +24,7 @@
 2. 세션 스레드가 FIFO 실행 권한을 받아 context와 stream을 만든다.
 3. 헤더를 읽고 opcode별 길이와 reserved 필드를 검사한다. 잘못된 헤더는 오류 응답 후 연결을 닫는다. 본문을 읽거나 대량 할당하지 않는다.
 4. 본문을 읽고 HELLO 상태, 식별자, 문자열, fatbin 외부 헤더, 인자 크기, 메모리 범위를 검사한다.
-5. GPU 요청은 FIFO에 들어간다. 권한을 받은 스레드가 CUDA 호출과 stream 동기화를 수행한다.
+5. GPU 요청은 FIFO에 들어간다. 권한을 받은 스레드가 CUDA 호출과 context 동기화를 수행한다.
 6. 완료를 확인한 뒤 실행 권한을 반환하고 응답을 보낸다.
 
 HELLO는 최초 한 번만 허용한다. BYE에는 기존 클라이언트와 같이 응답하지 않는다. 본문 검증 오류와 할당량 초과는 오류 응답 후 다음 요청을 받을 수 있다. CUDA 실행 오류는 상태를 응답하고 세션을 정리한다. 수신·응답 실패와 수신 버퍼 할당 실패도 정리 경로로 이어진다. D2H 응답·launch 인자 버퍼의 할당 실패는 GPU 자원에 변화가 없으므로 오류 응답 후 연결을 유지한다.
@@ -35,7 +35,7 @@ HELLO는 최초 한 번만 허용한다. BYE에는 기존 클라이언트와 같
 
 클라이언트는 Runtime API를 가로채지만, 서버 실행부는 **Driver API만 사용**한다. Runtime 상태 코드 헤더는 응답 오류값을 위해 포함한다. 서버에서 Runtime의 primary context를 만들거나 다른 context와 섞지 않으며, libcudart 링크도 필요하지 않다.
 
-커널, D2D 복사, memset은 세션 stream에 제출한다. H2D와 D2H는 일반 호스트 버퍼를 받는 동기 Driver 복사를 사용한다. 각 요청 끝의 `cuStreamSynchronize`까지 실행 권한을 유지한다. OP_SYNC도 이 stream만 동기화한다. 기기 전체를 동기화하는 `cudaDeviceSynchronize`는 호출하지 않는다. FIFO 순서를 기다리는 시간은 여전히 발생한다.
+커널, D2D 복사, memset은 세션 stream에 제출한다. H2D와 D2H는 일반 호스트 버퍼를 받는 동기 Driver 복사를 context의 NULL stream에서 사용한다. `CU_STREAM_NON_BLOCKING` stream은 NULL stream을 기다리지 않고, pageable H2D 복사는 DMA가 끝나기 전에 반환할 수 있다. 그래서 각 요청 끝에서 `cuStreamSynchronize`가 아니라 `cuCtxSynchronize`로 그 세션 context의 모든 작업이 끝날 때까지 실행 권한을 유지한다. context는 세션 전용이므로 다른 세션의 작업은 기다리지 않는다. OP_SYNC도 같은 방식이다. 기기 전체를 동기화하는 `cudaDeviceSynchronize`는 호출하지 않는다. FIFO 순서를 기다리는 시간은 여전히 발생한다.
 
 이 정책에서는 커널 요청의 응답 시점에 GPU 실행도 끝난다. 일반 CUDA의 비동기 launch보다 동기화가 강하다. 현재 wire에는 클라이언트 stream 식별자가 없으므로 사용자 stream 여러 개를 원격화하지 않는다.
 
@@ -43,7 +43,7 @@ HELLO는 최초 한 번만 허용한다. BYE에는 기존 클라이언트와 같
 
 큐에 실제로 연결된 순서로 GPU 요청을 허용한다. mutex를 먼저 획득한 스레드가 곧 다음 실행자라는 가정은 하지 않는다. 작업 상태는 WAITING, RUNNING, DONE, CANCELLED로 구분한다.
 
-한 번에 작업 하나만 RUNNING이다. `cuLaunchKernel`의 반환은 완료가 아니다. stream의 완료 또는 실행 오류를 확인한 뒤에만 DONE으로 바꾸고 다음 작업을 깨운다. 실패한 context의 남은 자원은 해당 세션의 정리 작업에서 회수한다.
+한 번에 작업 하나만 RUNNING이다. `cuLaunchKernel`의 반환은 완료가 아니다. 세션 context의 작업 완료 또는 실행 오류를 확인한 뒤에만 DONE으로 바꾸고 다음 작업을 깨운다. 실패한 context의 남은 자원은 해당 세션의 정리 작업에서 회수한다.
 
 세션 생성·정리도 큐를 통과한다. FIFO는 비선점 방식이며 긴 커널을 강제로 중단하지 않는다. 시간 공정성, 처리량 향상, 커널 실행 시간 제한을 보장하지 않는다.
 
@@ -55,7 +55,7 @@ HELLO는 최초 한 번만 허용한다. BYE에는 기존 클라이언트와 같
 
 | 항목 | 기본값 |
 | --- | --- |
-| 요청 본문 / D2H 응답 | 각각 64 MiB |
+| 요청 본문 / D2H 응답 | 각각 64 MiB (클라이언트가 1MB보다 큰 복사를 1MB 조각으로 나눠 보내므로 `cudaMemcpy` 크기는 제한하지 않음) |
 | 세션의 추적된 GPU 메모리 | 256 MiB |
 | 동시 세션 | 16 |
 | 세션의 메모리 할당 / 모듈 / 함수 | 4096 / 64 / 1024 |
@@ -81,7 +81,7 @@ BYE, EOF, 잘린 본문, 송수신 실패에서는 담당 스레드가 정리를
 
 SIGINT·SIGTERM 처리기는 종료 플래그만 설정한다. 주 루프는 약 100ms 간격으로 이를 확인해 접속 수락을 멈추고, 스케줄러의 일반 대기 작업을 취소하며, 연결 소켓에 shutdown을 호출한다. 실행 중인 작업은 완료를 기다린다. 정리 작업은 종료 상태에서도 허용한다. 모든 worker를 join한 뒤 스케줄러를 파괴한다.
 
-정리 순서는 stream 완료 확인 → 남은 메모리 해제 → 모듈 해제 → stream 파괴 → context 파괴다. 개별 해제가 실패해도 context 파괴를 시도하며 Driver 오류 이름·코드·설명을 로그에 남긴다. 손상된 드라이버나 끝나지 않는 커널까지 정상 종료를 보장하지 않는다.
+정리 순서는 context 작업 완료 확인 → 남은 메모리 해제 → 모듈 해제 → stream 파괴 → context 파괴다. 개별 해제가 실패해도 context 파괴를 시도하며 Driver 오류 이름·코드·설명을 로그에 남긴다. 손상된 드라이버나 끝나지 않는 커널까지 정상 종료를 보장하지 않는다.
 
 ## 빌드와 테스트
 

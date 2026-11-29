@@ -32,3 +32,5 @@ bench/results/
 /bench/*.csv
 *.status
 *.sock
+gpu_workloads
+small_calls
